@@ -31,12 +31,12 @@ pub struct Conditioning {
 pub fn condition(
     model: &mut Gguf,
     t: f32,
-    project: impl Fn(&Matrix<'_>, &[f32]) -> std::io::Result<Vec<f32>>,
+    mut project: impl FnMut(&Matrix<'_>, &[f32]) -> std::io::Result<Vec<f32>>,
 ) -> Result<Conditioning> {
     if !t.is_finite() {
         candle_core::bail!("model timestep must be finite");
     }
-    let linear = |model: &mut Gguf, prefix: &str, x: &[f32]| -> Result<Tensor> {
+    let mut linear = |model: &mut Gguf, prefix: &str, x: &[f32]| -> Result<Tensor> {
         let weight_name = format!("{prefix}.weight");
         let bias_name = format!("{prefix}.bias");
         let Some(weight) = model.tensors().get(&weight_name) else {

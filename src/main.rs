@@ -7,15 +7,51 @@ use trellis2::{
     gpu::{self, Vulkan},
     input,
     q4::Matrix,
+    ss_decoder::SparseStructureDecoder,
+    structure_flow::{Flow, Stage, structure_coords},
 };
 
 const USAGE: &str = "\
 trellis2 adapters
 trellis2 encode-dino <dinov3.gguf> <masked.png> <features.f32le> [--size 512|1024] [--adapter <index>]
+trellis2 sample-structure <models-dir> <features.f32le> <coords.i32le> [--seed <u32>] [--steps <count>] [--adapter <index>]
 trellis2 verify-q4 <model.gguf> <tensor> [--adapter <index>] [--allow-software]";
 
 fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, USAGE)
+}
+
+struct GenerationOptions {
+    seed: u32,
+    steps: usize,
+    adapter: Option<usize>,
+}
+
+impl GenerationOptions {
+    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, Box<dyn Error>> {
+        let mut seed = None;
+        let mut steps = None;
+        let mut adapter = None;
+        while let Some(flag) = args.next() {
+            let value = args.next().ok_or_else(usage)?;
+            let value = value.to_str().ok_or_else(usage)?;
+            match flag.to_str() {
+                Some("--seed") if seed.is_none() => seed = Some(value.parse()?),
+                Some("--steps") if steps.is_none() => steps = Some(value.parse()?),
+                Some("--adapter") if adapter.is_none() => adapter = Some(value.parse()?),
+                _ => return Err(usage().into()),
+            }
+        }
+        let steps = steps.unwrap_or(12);
+        if steps == 0 {
+            return Err(io::Error::other("--steps must be positive").into());
+        }
+        Ok(Self {
+            seed: seed.unwrap_or(42),
+            steps,
+            adapter,
+        })
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -84,6 +120,57 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "DINOv3 {:?} on {} in {:.2?}",
                 embedding.dims(),
+                gpu.info().name,
+                start.elapsed()
+            );
+        }
+        Some("sample-structure") => {
+            use std::{io::Write, path::PathBuf};
+
+            let models = PathBuf::from(args.next().ok_or_else(usage)?);
+            let features = args.next().ok_or_else(usage)?;
+            let output = args.next().ok_or_else(usage)?;
+            let options = GenerationOptions::parse(args)?;
+            let features = fs::read(features)?;
+            if features.is_empty() || !features.len().is_multiple_of(4 * 1024) {
+                return Err(
+                    io::Error::other("expected little-endian F32 features of width 1024").into(),
+                );
+            }
+            let features: Vec<_> = features
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            if !features.iter().all(|x| x.is_finite()) {
+                return Err(io::Error::other("non-finite image features").into());
+            }
+            let gpu = Vulkan::open(options.adapter, false)?;
+            let start = Instant::now();
+            let coords = structure_coords();
+            let mut latent =
+                trellis2::seeded_noise(options.seed, coords.len() * Stage::Structure.channels());
+            Flow::load(models.join("ss_flow.gguf"), Stage::Structure)?.sample(
+                &mut latent,
+                &coords,
+                &features,
+                &Stage::Structure.sampler(options.steps),
+                |m, x| gpu.project(m, x),
+                |shape, q, k, v| gpu.attention(shape, q, k, v),
+            )?;
+            let active =
+                SparseStructureDecoder::load(models.join("ss_dec.gguf"))?.decode(&latent)?;
+            let mut file = io::BufWriter::new(fs::File::create_new(output)?);
+            for coord in &active {
+                for value in coord {
+                    file.write_all(&value.to_le_bytes())?;
+                }
+            }
+            file.flush()?;
+            println!(
+                "Sparse structure: {} active voxels on {} in {:.2?}",
+                active.len(),
                 gpu.info().name,
                 start.elapsed()
             );

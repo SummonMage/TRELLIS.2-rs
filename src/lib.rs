@@ -4,6 +4,22 @@ pub mod dino_encoder;
 pub mod gguf;
 pub mod gpu;
 pub mod input;
+pub mod mesh;
+mod noise;
 pub mod q4;
 pub mod sampler;
+pub mod sparse;
+pub mod ss_block;
+pub mod ss_decoder;
+pub mod structure_flow;
 pub mod timestep;
+
+pub fn seeded_noise(seed: u32, elements: usize) -> Vec<f32> {
+    noise::Noise::new(seed).latent(elements)
+}
+
+pub fn seeded_shape_noise(seed: u32, elements: usize) -> Vec<f32> {
+    let mut noise = noise::Noise::new(seed);
+    noise.skip(16 * 16 * 16 * 8);
+    noise.latent(elements)
+}
