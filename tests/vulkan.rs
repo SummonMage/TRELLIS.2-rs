@@ -2,6 +2,37 @@ use trellis2::{gpu::Vulkan, q4::Matrix};
 
 #[test]
 #[ignore = "requires hardware Vulkan; run explicitly on each GPU vendor"]
+fn streaming_attention_matches_reference() {
+    use trellis2::attention::{AttentionShape, reference};
+
+    let index = std::env::var("TRELLIS_ADAPTER")
+        .ok()
+        .map(|v| v.parse().unwrap());
+    let gpu = Vulkan::open(index, false).unwrap();
+    let shape = AttentionShape {
+        heads: 2,
+        query_tokens: 3,
+        key_tokens: 157,
+        channels: 96,
+    };
+    let values = |tokens, salt| {
+        (0..shape.heads * tokens * shape.channels)
+            .map(|i| ((31 * i + i / 11 + salt) % 503) as f32 / 71.0 - 3.5)
+            .collect::<Vec<_>>()
+    };
+    let q = values(shape.query_tokens, 2);
+    let k = values(shape.key_tokens, 47);
+    let v = values(shape.key_tokens, 23);
+    let expected = reference(shape, &q, &k, &v).unwrap();
+    let actual = gpu.attention(shape, &q, &k, &v).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 5e-5, "attention output {i}: {a} vs {b}");
+    }
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan; run explicitly on each GPU vendor"]
 fn q4_batch_matches_reference() {
     let index = std::env::var("TRELLIS_ADAPTER")
         .ok()

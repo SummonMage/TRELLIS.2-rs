@@ -4,6 +4,7 @@ use std::{borrow::Cow, io, sync::mpsc};
 
 use wgpu::util::DeviceExt;
 
+use crate::attention::{Attention, AttentionShape};
 use crate::q4::{BLOCK_WIDTH, Matrix};
 
 fn instance() -> wgpu::Instance {
@@ -38,6 +39,7 @@ pub struct Vulkan {
     device: wgpu::Device,
     queue: wgpu::Queue,
     q4: wgpu::ComputePipeline,
+    attention: Attention,
 }
 
 impl Vulkan {
@@ -78,16 +80,29 @@ impl Vulkan {
         if let Some(err) = pollster::block_on(validation.pop()) {
             return Err(io::Error::other(err));
         }
+        let attention = Attention::new(&device)?;
         Ok(Self {
             info,
             device,
             queue,
             q4,
+            attention,
         })
     }
 
     pub fn info(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    pub fn attention(
+        &self,
+        shape: AttentionShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        self.attention
+            .run(&self.device, &self.queue, shape, q, k, v)
     }
 
     /// Input and output are batch-major. Weights are uploaded packed and never

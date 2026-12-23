@@ -1,3 +1,4 @@
+pub mod attention;
 pub mod dino;
 pub mod gguf;
 pub mod gpu;
