@@ -5,4 +5,7 @@ edition = "2024"
 rust-version = "1.87"
 
 [dependencies]
+bytemuck = "1.25"
 half = "2.7"
+pollster = "0.4"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }

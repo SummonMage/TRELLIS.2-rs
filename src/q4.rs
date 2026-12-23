@@ -15,7 +15,7 @@ impl<'a> Matrix<'a> {
     pub fn new(bytes: &'a [u8], inputs: usize, outputs: usize) -> io::Result<Self> {
         if inputs == 0
             || outputs == 0
-            || inputs % BLOCK_WIDTH != 0
+            || !inputs.is_multiple_of(BLOCK_WIDTH)
             || (inputs / BLOCK_WIDTH)
                 .checked_mul(BLOCK_BYTES)
                 .and_then(|stride| stride.checked_mul(outputs))
@@ -47,7 +47,7 @@ impl<'a> Matrix<'a> {
 
     pub fn batch_size(&self, activations: &[f32]) -> io::Result<usize> {
         let batch = activations.len() / self.inputs;
-        if batch == 0 || activations.len() % self.inputs != 0 {
+        if batch == 0 || !activations.len().is_multiple_of(self.inputs) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "activations must have shape [nonzero batch, inputs]",
