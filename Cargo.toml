@@ -1,0 +1,8 @@
+[package]
+name = "trellis2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+
+[dependencies]
+half = "2.7"
