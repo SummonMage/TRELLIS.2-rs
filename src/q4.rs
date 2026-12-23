@@ -68,8 +68,10 @@ impl<'a> Matrix<'a> {
             for row in self.bytes.chunks_exact(self.bytes.len() / self.outputs) {
                 let mut dot = 0.0f64;
                 for (q, x) in row
-                    .chunks_exact(BLOCK_BYTES)
-                    .zip(x.chunks_exact(BLOCK_WIDTH))
+                    .as_chunks::<BLOCK_BYTES>()
+                    .0
+                    .iter()
+                    .zip(x.as_chunks::<BLOCK_WIDTH>().0)
                 {
                     let d = half::f16::from_le_bytes([q[0], q[1]]).to_f64();
                     for i in 0..16 {

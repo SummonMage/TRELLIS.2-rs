@@ -10,7 +10,7 @@ fn q4_batch_matches_reference() {
     eprintln!("Testing {:?}", gpu.info());
     // Odd block count exercises the last half-word and an unaligned next row.
     let mut packed = [0u8; 18 * 15];
-    for (i, block) in packed.chunks_exact_mut(18).enumerate() {
+    for (i, block) in packed.as_chunks_mut::<18>().0.iter_mut().enumerate() {
         let scale = if i % 2 == 0 { -0.25 } else { 0.5 };
         block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
         for (j, byte) in block[2..].iter_mut().enumerate() {
