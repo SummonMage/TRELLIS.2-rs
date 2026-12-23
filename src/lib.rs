@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod dino;
+pub mod dino_encoder;
 pub mod gguf;
 pub mod gpu;
 pub mod input;

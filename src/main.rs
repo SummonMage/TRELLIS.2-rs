@@ -1,13 +1,17 @@
-use std::{env, error::Error, io, time::Instant};
+use std::{env, error::Error, fs, io, time::Instant};
 
 use trellis2::{
+    attention::AttentionShape,
+    dino_encoder::DinoEncoder,
     gguf::{Gguf, Kind},
     gpu::{self, Vulkan},
+    input,
     q4::Matrix,
 };
 
 const USAGE: &str = "\
 trellis2 adapters
+trellis2 encode-dino <dinov3.gguf> <masked.png> <features.f32le> [--size 512|1024] [--adapter <index>]
 trellis2 verify-q4 <model.gguf> <tensor> [--adapter <index>] [--allow-software]";
 
 fn usage() -> io::Error {
@@ -24,6 +28,65 @@ fn main() -> Result<(), Box<dyn Error>> {
                     info.name, info.vendor, info.device_type, info.driver, info.driver_info
                 );
             }
+        }
+        Some("encode-dino") => {
+            let checkpoint = args.next().ok_or_else(usage)?;
+            let image = args.next().ok_or_else(usage)?;
+            let output = args.next().ok_or_else(usage)?;
+            let mut index = None;
+            let mut size = None;
+            while let Some(flag) = args.next() {
+                let value = args.next().ok_or_else(usage)?;
+                let value = value.to_str().ok_or_else(usage)?;
+                match flag.to_str() {
+                    Some("--adapter") if index.is_none() => index = Some(value.parse()?),
+                    Some("--size") if size.is_none() => {
+                        size = Some(match value {
+                            "512" => 512,
+                            "1024" => 1024,
+                            _ => return Err(usage().into()),
+                        });
+                    }
+                    _ => return Err(usage().into()),
+                }
+            }
+            let gpu = Vulkan::open(index, false)?;
+            let start = Instant::now();
+            let image = input::load_masked(image, size.unwrap_or(512)).map_err(io::Error::other)?;
+            let mut encoder = DinoEncoder::load(checkpoint)?;
+            let embedding = encoder.forward(
+                &image,
+                |m, x| gpu.project(m, x),
+                |q, k, v, heads, tokens, channels| {
+                    gpu.attention(
+                        AttentionShape {
+                            heads,
+                            query_tokens: tokens,
+                            key_tokens: tokens,
+                            channels,
+                        },
+                        q,
+                        k,
+                        v,
+                    )
+                },
+            )?;
+            let data = embedding.flatten_all()?.to_vec1::<f32>()?;
+            if !data.iter().all(|x| x.is_finite()) {
+                return Err(io::Error::other("non-finite DINOv3 output").into());
+            }
+            let mut file = io::BufWriter::new(fs::File::create_new(output)?);
+            use io::Write;
+            for value in data {
+                file.write_all(&value.to_le_bytes())?;
+            }
+            file.flush()?;
+            println!(
+                "DINOv3 {:?} on {} in {:.2?}",
+                embedding.dims(),
+                gpu.info().name,
+                start.elapsed()
+            );
         }
         Some("verify-q4") => {
             let path = args.next().ok_or_else(usage)?;

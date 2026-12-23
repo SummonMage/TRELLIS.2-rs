@@ -1,6 +1,63 @@
 use trellis2::{gguf::Gguf, gpu::Vulkan, timestep};
 
 #[test]
+#[ignore = "requires hardware Vulkan and TRELLIS_DINO pointing to dinov3.gguf"]
+fn dino_first_block_matches_cpu() {
+    use candle_core::{Device, Tensor};
+    use trellis2::{
+        attention::{AttentionShape, reference},
+        dino_encoder::DinoEncoder,
+    };
+
+    let path = std::env::var_os("TRELLIS_DINO").expect("set TRELLIS_DINO");
+    let index = std::env::var("TRELLIS_ADAPTER")
+        .ok()
+        .map(|v| v.parse().unwrap());
+    let gpu = Vulkan::open(index, false).unwrap();
+    let mut model = DinoEncoder::load(path).unwrap();
+    let pixels: Vec<f32> = (0..3 * 32 * 32)
+        .map(|i| ((i * 17 % 127) as f32 - 63.0) / 32.0)
+        .collect();
+    let input = Tensor::from_vec(pixels, (1, 3, 32, 32), &Device::Cpu).unwrap();
+    let shape = |heads, tokens, channels| AttentionShape {
+        heads,
+        query_tokens: tokens,
+        key_tokens: tokens,
+        channels,
+    };
+    let cpu = model
+        .forward_prefix(
+            &input,
+            1,
+            |m, x| m.project(x),
+            |q, k, v, heads, tokens, channels| reference(shape(heads, tokens, channels), q, k, v),
+        )
+        .unwrap();
+    let vk = model
+        .forward_prefix(
+            &input,
+            1,
+            |m, x| gpu.project(m, x),
+            |q, k, v, heads, tokens, channels| {
+                gpu.attention(shape(heads, tokens, channels), q, k, v)
+            },
+        )
+        .unwrap();
+    assert_eq!(vk.dims(), &[1, 9, 1024]);
+    let to_vec = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let mut max = 0f32;
+    for (i, (a, b)) in to_vec(cpu).into_iter().zip(to_vec(vk)).enumerate() {
+        let error = (a - b).abs();
+        assert!(
+            error < 2e-4,
+            "DINOv3 block output {i}: CPU {a} != Vulkan {b}"
+        );
+        max = max.max(error);
+    }
+    eprintln!("DINOv3 block 0: max absolute error {max:e}");
+}
+
+#[test]
 #[ignore = "requires TRELLIS_DINO pointing to dinov3.gguf"]
 fn dino_patch_embeddings_from_checkpoint() {
     use candle_core::{DType, Device, Tensor};

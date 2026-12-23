@@ -8,21 +8,23 @@ a mesh. It does not invoke Python, `trellis.cpp`, CUDA, or any cloud service.
 `wgpu` runs the quantized projections on Vulkan. The Q4_0 shader uses FP32
 accumulation and unpacks the half-precision scales from the packed bytes without
 requiring shader FP16, subgroups, or a vendor-specific extension. Weights are
-not expanded into an FP16 or FP32 GPU buffer. Candle runs the DINOv3 patch
-embedding and host tensor operations for timestep conditioning. The Rust
-Euler sampler supports interval guidance and the reference Q4 rescale guards.
+not expanded into an FP16 or FP32 GPU buffer. Candle runs DINOv3's patch
+embedding and host tensor operations; Vulkan runs its projections and
+attention through all 24 blocks. The Rust Euler sampler supports interval
+guidance and the reference Q4 rescale guards.
 The Vulkan attention kernel streams softmax blocks without allocating a
 query-by-key score matrix.
 
 | Target | Hardware validation |
 | --- | --- |
-| AMD RADV | Radeon RX 7900 XT: Q4_0 projections, streaming attention, and timestep conditioning |
+| AMD RADV | Radeon RX 7900 XT: DINOv3, Q4_0 projections, attention, and timestep conditioning |
 | NVIDIA Vulkan | Not yet tested |
 | Intel Vulkan | Not yet tested |
 
 The backend targets all three vendors through the same shader path. Automatic
-software fallback is disabled. A single projection is not a measurement of the
-complete model's VRAM usage.
+software fallback is disabled. The masked mage image at 512² completed the
+DINOv3 stage in 37.94 s in a debug build, with a sampled peak of 0.200 GiB
+process-resident VRAM. This is not a measurement of the complete model.
 
 ## Test
 
@@ -34,9 +36,15 @@ cargo test --locked
 cargo run --locked -- adapters
 cargo test --locked --test vulkan -- --ignored --nocapture
 cargo run --locked -- verify-q4 /path/to/ss_flow.gguf adaLN_modulation.1.weight
+cargo run --locked -- encode-dino /path/to/dinov3.gguf masked.png features.f32le
 TRELLIS_SS_FLOW=/path/to/ss_flow.gguf TRELLIS_DINO=/path/to/dinov3.gguf \
-  cargo test --locked --test checkpoint -- --ignored --nocapture
+  cargo test --locked -- --ignored --nocapture
 ```
+
+`encode-dino` takes a PNG with an existing alpha mask. It writes raw
+little-endian F32 features in token-major order: `[1,1029,1024]` at 512²
+(default), or `[1,4101,1024]` with `--size 1024`. It will not overwrite an
+existing output.
 
 Set `TRELLIS_ADAPTER` for hardware tests or pass `--adapter <index>` to
 `verify-q4` to select a device from the adapter list.
