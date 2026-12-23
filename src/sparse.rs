@@ -74,7 +74,7 @@ impl SparseTensor {
 }
 
 /// 3x3x3 submanifold neighbors; the output topology is unchanged. Tap
-/// `9*(dz+1) + 3*(dy+1) + dx+1` reads input at `output_xyz + [dx,dy,dz]`.
+/// `9*(dx+1) + 3*(dy+1) + dz+1` reads input at `output_xyz + [dx,dy,dz]`.
 /// The table is tap-major (`tap * rows + row`), with missing entries set to
 /// `rows`, the index of an extra all-zero input row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,9 +90,9 @@ impl NeighborTable {
         let sentinel = rows as i32;
         let mut indices = vec![sentinel; size(SUBM_TAPS, rows)?];
         for tap in 0..SUBM_TAPS {
-            let dx = (tap % 3) as i32 - 1;
+            let dx = (tap / 9) as i32 - 1;
             let dy = (tap / 3 % 3) as i32 - 1;
-            let dz = (tap / 9) as i32 - 1;
+            let dz = (tap % 3) as i32 - 1;
             let tap_indices = &mut indices[tap * rows..(tap + 1) * rows];
             for (&[x, y, z], out) in coords.iter().zip(tap_indices) {
                 if let (Some(x), Some(y), Some(z)) =
@@ -207,7 +207,7 @@ impl CompactNeighbors {
 }
 
 /// CPU reference convolution for finite features and F32 weights, with bias
-/// added after summing all taps. The checkpoint KZYXC layout is flattened as
+/// added after summing all taps. The checkpoint kernel layout is flattened as
 /// `((out_channel * 27 + tap) * in_channels + in_channel)`.
 pub fn submanifold_conv3d(
     table: &NeighborTable,
@@ -403,6 +403,12 @@ mod tests {
         expected[21 * 4 + 1] = 3;
         expected[22 * 4] = 3; // +z
         expected[25 * 4 + 2] = 3;
+        let expected: Vec<_> = (0..27)
+            .flat_map(|tap| {
+                let swapped = (tap % 3) * 9 + (tap / 3 % 3) * 3 + tap / 9;
+                expected[swapped * 4..(swapped + 1) * 4].iter().copied()
+            })
+            .collect();
         assert_eq!(table.indices(), expected);
         assert_eq!(table.sentinel(), 4);
     }
@@ -412,7 +418,7 @@ mod tests {
         let table = NeighborTable::build(&[[4, 7, 2], [5, 7, 2], [4, 6, 2], [4, 7, 3]]).unwrap();
         let local = table.compact(0..1).unwrap();
         assert_eq!(local.output_rows(), 0..1);
-        assert_eq!(local.source_rows(), [2, 0, 1, 3]);
+        assert_eq!(local.source_rows(), [2, 0, 3, 1]);
         let mut expected = [4; 27];
         for (index, tap) in [10, 13, 14, 22].into_iter().enumerate() {
             expected[tap] = index as i32;
@@ -422,7 +428,7 @@ mod tests {
             local
                 .gather_padded(&[1., 2., 3., 4., 5., 6., 7., 8.], 2)
                 .unwrap(),
-            [5., 6., 1., 2., 3., 4., 7., 8., 0., 0.]
+            [5., 6., 1., 2., 7., 8., 3., 4., 0., 0.]
         );
         assert_eq!(table.compact(2..2).unwrap().sentinel(), 0);
         assert!(table.compact(0..5).is_err());
@@ -432,7 +438,7 @@ mod tests {
     fn convolution_reads_checkpoint_kzyxc_and_adds_bias_after_taps() {
         let table = NeighborTable::build(&[[11, 0, 0], [10, 0, 0]]).unwrap();
         let mut weights = [0.0; 2 * 27 * 2];
-        for (tap, w) in [(12, [2., 5.]), (13, [7., 11.]), (14, [13., 17.])] {
+        for (tap, w) in [(4, [2., 5.]), (13, [7., 11.]), (22, [13., 17.])] {
             weights[tap * 2..tap * 2 + 2].copy_from_slice(&w);
         }
         let out1 = 27 * 2 + 13 * 2;
@@ -451,7 +457,7 @@ mod tests {
 
         let mut weights = [0.0; 27];
         weights[13] = 1e20;
-        weights[14] = -1e20;
+        weights[22] = -1e20;
         assert_eq!(
             submanifold_conv3d_range(&table, 1..2, &[1., 1.], 1, &weights, &[3.]).unwrap(),
             [3.]

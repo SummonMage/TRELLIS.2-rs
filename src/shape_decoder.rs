@@ -242,7 +242,9 @@ impl Conv {
                 let source = table.indices()[tap * table.rows() + row];
                 if source != table.sentinel() {
                     let source = source as usize * self.ci;
-                    dst.copy_from_slice(&x[source..source + self.ci]);
+                    for (d, &s) in dst.iter_mut().zip(&x[source..source + self.ci]) {
+                        *d = f16::from_f32(s).to_f32();
+                    }
                 }
             }
         }
