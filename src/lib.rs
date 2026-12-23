@@ -8,6 +8,7 @@ pub mod mesh;
 mod noise;
 pub mod q4;
 pub mod sampler;
+pub mod shape_decoder;
 pub mod sparse;
 pub mod ss_block;
 pub mod ss_decoder;

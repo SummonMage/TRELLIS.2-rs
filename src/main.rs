@@ -1,20 +1,22 @@
-use std::{env, error::Error, fs, io, time::Instant};
+use std::{env, error::Error, fs, io, path::Path, time::Instant};
 
 use trellis2::{
     attention::AttentionShape,
     dino_encoder::DinoEncoder,
     gguf::{Gguf, Kind},
     gpu::{self, Vulkan},
-    input,
+    input, mesh,
     q4::Matrix,
+    shape_decoder::ShapeDecoder,
     ss_decoder::SparseStructureDecoder,
-    structure_flow::{Flow, Stage, structure_coords},
+    structure_flow::{Flow, Stage, denormalize_shape, structure_coords},
 };
 
 const USAGE: &str = "\
 trellis2 adapters
 trellis2 encode-dino <dinov3.gguf> <masked.png> <features.f32le> [--size 512|1024] [--adapter <index>]
 trellis2 sample-structure <models-dir> <features.f32le> <coords.i32le> [--seed <u32>] [--steps <count>] [--adapter <index>]
+trellis2 generate-512 <models-dir> <masked.png> <out.glb> [--seed <u32>] [--steps <count>] [--adapter <index>]
 trellis2 verify-q4 <model.gguf> <tensor> [--adapter <index>] [--allow-software]";
 
 fn usage() -> io::Error {
@@ -148,19 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let gpu = Vulkan::open(options.adapter, false)?;
             let start = Instant::now();
-            let coords = structure_coords();
-            let mut latent =
-                trellis2::seeded_noise(options.seed, coords.len() * Stage::Structure.channels());
-            Flow::load(models.join("ss_flow.gguf"), Stage::Structure)?.sample(
-                &mut latent,
-                &coords,
-                &features,
-                &Stage::Structure.sampler(options.steps),
-                |m, x| gpu.project(m, x),
-                |shape, q, k, v| gpu.attention(shape, q, k, v),
-            )?;
-            let active =
-                SparseStructureDecoder::load(models.join("ss_dec.gguf"))?.decode(&latent)?;
+            let active = sample_structure(&models, &features, &options, &gpu)?;
             let mut file = io::BufWriter::new(fs::File::create_new(output)?);
             for coord in &active {
                 for value in coord {
@@ -173,6 +163,78 @@ fn main() -> Result<(), Box<dyn Error>> {
                 active.len(),
                 gpu.info().name,
                 start.elapsed()
+            );
+        }
+        Some("generate-512") => {
+            let models = args.next().ok_or_else(usage)?;
+            let models = Path::new(&models);
+            let image = args.next().ok_or_else(usage)?;
+            let output = args.next().ok_or_else(usage)?;
+            let output = Path::new(&output);
+            let options = GenerationOptions::parse(args)?;
+            let gpu = Vulkan::open(options.adapter, false)?;
+            let start = Instant::now();
+            let image = input::load_masked(image, 512).map_err(io::Error::other)?;
+            let embedding = DinoEncoder::load(models.join("dinov3.gguf"))?.forward(
+                &image,
+                |m, x| gpu.project(m, x),
+                |q, k, v, heads, tokens, channels| {
+                    gpu.attention(
+                        AttentionShape {
+                            heads,
+                            query_tokens: tokens,
+                            key_tokens: tokens,
+                            channels,
+                        },
+                        q,
+                        k,
+                        v,
+                    )
+                },
+            )?;
+            let features = embedding.flatten_all()?.to_vec1::<f32>()?;
+            if !features.iter().all(|x| x.is_finite()) {
+                return Err(io::Error::other("non-finite DINOv3 output").into());
+            }
+            eprintln!(
+                "DINOv3 encoded on {} in {:.2?}",
+                gpu.info().name,
+                start.elapsed()
+            );
+            let coords = sample_structure(models, &features, &options, &gpu)?;
+            eprintln!(
+                "Sparse structure: {} active voxels at {:.2?}",
+                coords.len(),
+                start.elapsed()
+            );
+            if coords.is_empty() {
+                return Err(io::Error::other("sparse structure is empty").into());
+            }
+            let mut latent =
+                trellis2::seeded_shape_noise(options.seed, coords.len() * Stage::Shape.channels());
+            Flow::load(models.join("shape_flow_512.gguf"), Stage::Shape)?.sample(
+                &mut latent,
+                &coords,
+                &features,
+                &Stage::Shape.sampler(options.steps),
+                |m, x| gpu.project(m, x),
+                |shape, q, k, v| gpu.attention(shape, q, k, v),
+            )?;
+            eprintln!("Shape latent sampled at {:.2?}", start.elapsed());
+            denormalize_shape(&mut latent)?;
+            let decoded = ShapeDecoder::load(models.join("shape_dec.gguf"))?.decode(
+                &latent,
+                &coords,
+                |m, x| gpu.project(m, x),
+            )?;
+            let mesh = mesh::dual_grid_to_mesh(&decoded.coords, &decoded.feats7, 512)?;
+            mesh::write_glb(output, &mesh)?;
+            println!(
+                "Wrote {} vertices and {} triangles to {} in {:.2?}",
+                mesh.vertices.len(),
+                mesh.triangles.len(),
+                output.display(),
+                start.elapsed(),
             );
         }
         Some("verify-q4") => {
@@ -240,4 +302,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => return Err(usage().into()),
     }
     Ok(())
+}
+
+fn sample_structure(
+    models: &Path,
+    features: &[f32],
+    options: &GenerationOptions,
+    gpu: &Vulkan,
+) -> io::Result<Vec<[i32; 3]>> {
+    let coords = structure_coords();
+    let mut latent =
+        trellis2::seeded_noise(options.seed, coords.len() * Stage::Structure.channels());
+    Flow::load(models.join("ss_flow.gguf"), Stage::Structure)?.sample(
+        &mut latent,
+        &coords,
+        features,
+        &Stage::Structure.sampler(options.steps),
+        |m, x| gpu.project(m, x),
+        |shape, q, k, v| gpu.attention(shape, q, k, v),
+    )?;
+    SparseStructureDecoder::load(models.join("ss_dec.gguf"))?.decode(&latent)
 }

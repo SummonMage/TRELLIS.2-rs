@@ -1,7 +1,8 @@
 # TRELLIS.2-rs
 
-Work-in-progress native Rust port of TRELLIS.2. This crate does **not** yet generate
-a mesh. It does not invoke Python, `trellis.cpp`, CUDA, or any cloud service.
+Work-in-progress native Rust port of TRELLIS.2. The experimental 512³ pipeline
+targets untextured GLB geometry. It does not invoke Python, `trellis.cpp`, CUDA,
+or any cloud service.
 
 ## Vulkan bring-up
 
@@ -46,14 +47,24 @@ little-endian F32 features in token-major order: `[1,1029,1024]` at 512²
 (default), or `[1,4101,1024]` with `--size 1024`. It will not overwrite an
 existing output.
 
+To try the 512³ pipeline, put `dinov3.gguf`, `ss_flow.gguf`, `ss_dec.gguf`,
+`shape_flow_512.gguf`, and `shape_dec.gguf` from the same Q4 revision in one
+directory:
+
+```sh
+cargo run --release --locked -- generate-512 /path/to/models masked.png mesh.glb
+```
+
+The input needs an alpha mask. The default seed is 42; each flow uses 12 Euler
+steps. The GLB contains raw dual-grid triangles without simplification, hole
+filling, or textures.
+
 Set `TRELLIS_ADAPTER` for hardware tests or pass `--adapter <index>` to
 `verify-q4` to select a device from the adapter list.
 
 The known-good end-to-end reference is
 [`trellis.cpp` v0.8.1](https://github.com/pwilkin/trellis.cpp/tree/v0.8.1). It
-is not a build or runtime dependency. Before adding Studio integration, the
-Rust runner needs to reproduce 512 geometry with the same masked input and
-sampler, then reproduce the 1024 geometry / 512 texture preset and measure
-its peak VRAM.
+is not a build or runtime dependency. The 1024 geometry / 512 texture preset
+and Studio integration are not implemented.
 
 [weights]: https://huggingface.co/ilintar/trellis2-gguf/tree/b351a711f70feb136c98297c501a69b28586e594/q4

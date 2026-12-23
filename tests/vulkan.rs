@@ -49,11 +49,14 @@ fn q4_batch_matches_reference() {
         }
     }
     let weight = Matrix::new(&packed, 96, 5).unwrap();
-    let activations: Vec<_> = (0..192)
+    let activations: Vec<_> = (0..(96 * 257))
         .map(|i| ((i * 11 % 47) as f32 - 23.0) / 16.0)
         .collect();
-    assert_eq!(
-        gpu.project(&weight, &activations).unwrap(),
-        weight.project(&activations).unwrap()
-    );
+    // Exercise both the small-batch kernel and the tiled kernel's tails.
+    for input in [&activations[..192], &activations] {
+        assert_eq!(
+            gpu.project(&weight, input).unwrap(),
+            weight.project(input).unwrap()
+        );
+    }
 }

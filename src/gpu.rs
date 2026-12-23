@@ -7,6 +7,11 @@ use wgpu::util::DeviceExt;
 use crate::attention::{Attention, AttentionShape};
 use crate::q4::{BLOCK_WIDTH, Matrix};
 
+// Match the output tile of project_tiled in q4.wgsl.
+const Q4_TILE_COLS: usize = 32;
+const Q4_TILE_ROWS: usize = 16;
+const Q4_TILED_MIN_BATCH: usize = 8;
+
 fn instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
@@ -39,6 +44,7 @@ pub struct Vulkan {
     device: wgpu::Device,
     queue: wgpu::Queue,
     q4: wgpu::ComputePipeline,
+    q4_tiled: wgpu::ComputePipeline,
     attention: Attention,
 }
 
@@ -69,14 +75,18 @@ impl Vulkan {
             label: Some("Q4_0 projection"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("q4.wgsl"))),
         });
-        let q4 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Q4_0 projection"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("project"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = |entry_point| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module: &shader,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let q4 = pipeline("project");
+        let q4_tiled = pipeline("project_tiled");
         if let Some(err) = pollster::block_on(validation.pop()) {
             return Err(io::Error::other(err));
         }
@@ -86,6 +96,7 @@ impl Vulkan {
             device,
             queue,
             q4,
+            q4_tiled,
             attention,
         })
     }
@@ -106,12 +117,22 @@ impl Vulkan {
     }
 
     /// Input and output are batch-major. Weights are uploaded packed and never
-    /// expanded to a floating-point GPU buffer.
+    /// expanded outside the workgroup.
     pub fn project(&self, matrix: &Matrix<'_>, x: &[f32]) -> io::Result<Vec<f32>> {
         let batch = matrix.batch_size(x)?;
         let limits = self.device.limits();
         let dispatch_limit = limits.max_compute_workgroups_per_dimension as usize;
-        if batch > dispatch_limit || matrix.outputs() > dispatch_limit {
+        let (pipeline, cols, rows) =
+            if batch >= Q4_TILED_MIN_BATCH || matrix.outputs() > dispatch_limit {
+                (
+                    &self.q4_tiled,
+                    matrix.outputs().div_ceil(Q4_TILE_COLS),
+                    batch.div_ceil(Q4_TILE_ROWS),
+                )
+            } else {
+                (&self.q4, matrix.outputs(), batch)
+            };
+        if rows > dispatch_limit || cols > dispatch_limit {
             return Err(io::Error::other(
                 "Q4_0 projection exceeds Vulkan dispatch limits",
             ));
@@ -147,6 +168,7 @@ impl Vulkan {
         let shape = [
             (matrix.inputs() / BLOCK_WIDTH) as u32,
             matrix.outputs() as u32,
+            batch as u32,
         ];
         let params = input(
             "projection shape",
@@ -168,15 +190,15 @@ impl Vulkan {
         );
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("projection buffers"),
-            layout: &self.q4.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[&weights, &activations, &result, &params].map_with_index(),
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.q4);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(matrix.outputs() as u32, batch as u32, 1);
+            pass.dispatch_workgroups(cols as u32, rows as u32, 1);
         }
         encoder.copy_buffer_to_buffer(&result, 0, &readback, 0, Some(output_bytes));
         let submission = self.queue.submit([encoder.finish()]);
