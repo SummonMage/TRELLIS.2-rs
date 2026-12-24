@@ -31,9 +31,9 @@ const STREAM: usize =
 pub(crate) fn workspace(tokens: usize, image: usize) -> usize {
     let row = tokens * WIDTH;
     let context = image * WIDTH;
-    // Hidden, normalized, Q and attended; K/V; fused projection; rotary table,
+    // Hidden, normalized and Q; K/V; fused projection; rotary table,
     // image embeddings, latent upload and velocity (including readback).
-    4 * (4 * row
+    4 * (3 * row
         + 2 * row.max(context)
         + (tokens * MLP).max(2 * context)
         + tokens * HEAD
@@ -242,7 +242,6 @@ impl<'a> Block<'a> {
 struct Kernels {
     norm: ComputePipeline,
     heads: ComputePipeline,
-    rows: ComputePipeline,
     residual: ComputePipeline,
     gelu: ComputePipeline,
     bias: ComputePipeline,
@@ -260,25 +259,27 @@ impl Kernels {
         };
         let structure = module(include_str!("trellis_structure.wgsl"));
         let attention = module(include_str!("trellis_gpu_attention.wgsl"));
-        let pipeline = |module, name| {
+        let pipeline = |module, name, constants| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: None,
                 module,
                 entry_point: Some(name),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants,
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
         Self {
-            norm: pipeline(&structure, "norm"),
-            heads: pipeline(&structure, "heads"),
-            rows: pipeline(&structure, "rows"),
-            residual: pipeline(&structure, "residual"),
-            gelu: pipeline(&structure, "gelu"),
-            bias: pipeline(&structure, "bias"),
-            dense: pipeline(&structure, "dense"),
-            attention: pipeline(&attention, "attend128"),
+            norm: pipeline(&structure, "norm", &[]),
+            heads: pipeline(&structure, "heads", &[]),
+            residual: pipeline(&structure, "residual", &[]),
+            gelu: pipeline(&structure, "gelu", &[]),
+            bias: pipeline(&structure, "bias", &[]),
+            dense: pipeline(&structure, "dense", &[]),
+            attention: pipeline(&attention, "attend128", &[("ROW_OUTPUT", 1.0)]),
         }
     }
 }
@@ -290,7 +291,6 @@ struct Scratch {
     q: Buffer,
     k: Buffer,
     v: Buffer,
-    attended: Buffer,
     rope: Buffer,
     modulation: Buffer,
     latent: Buffer,
@@ -344,7 +344,6 @@ impl Scratch {
             q: buffer(row, Usage::STORAGE),
             k: buffer(kv, Usage::STORAGE),
             v: buffer(kv, Usage::STORAGE),
-            attended: buffer(row, Usage::STORAGE),
             rope: init(
                 &projector.device,
                 bytemuck::cast_slice(&rope),
@@ -534,7 +533,7 @@ impl<'a> Record<'a> {
         let s = self.scratch;
         self.dispatch(
             &self.kernels.attention,
-            &[(0, &s.q), (1, &s.k), (2, &s.v), (3, &s.attended)],
+            &[(0, &s.q), (1, &s.k), (2, &s.v), (3, &s.normalized)],
             &[
                 tokens as u32,
                 keys as u32,
@@ -544,16 +543,16 @@ impl<'a> Record<'a> {
             tokens.div_ceil(TILED_QUERIES),
             HEADS,
         );
-        self.dispatch(
-            &self.kernels.rows,
-            &[(0, &s.attended), (1, &s.normalized)],
-            &[WIDTH as u32, HEAD as u32, tokens as u32, 0, 0, 0, 0, 0],
-            WIDTH.div_ceil(128),
-            tokens,
-        );
     }
 
-    fn residual(&mut self, block: &Block<'_>, bias: u32, gate: Option<u32>, tokens: usize) {
+    fn residual(
+        &mut self,
+        block: &Block<'_>,
+        bias: u32,
+        gate: Option<u32>,
+        tokens: usize,
+        broadcast: bool,
+    ) {
         let s = self.scratch;
         self.dispatch(
             &self.kernels.residual,
@@ -565,7 +564,7 @@ impl<'a> Record<'a> {
             ],
             &[
                 WIDTH as u32,
-                0,
+                u32::from(broadcast),
                 u32::from(gate.is_some()),
                 block.modulation,
                 bias,
@@ -617,35 +616,44 @@ impl<'a> Record<'a> {
         self.heads(&s.v, c, tokens, b.qkv.bias, None, false, 3, 2);
         self.attention(tokens, tokens);
         self.linear(&b.self_out, &s.normalized, &s.raw, tokens);
-        self.residual(b, b.self_out.bias, Some(2 * width), tokens);
+        self.residual(b, b.self_out.bias, Some(2 * width), tokens, false);
 
-        self.norm(c, 0, 0, b.cross_bias, b.cross_scale, tokens);
-        self.linear(&b.cross_q, &s.normalized, &s.raw, tokens);
-        self.heads(
-            &s.q,
-            c,
-            tokens,
-            b.cross_q.bias,
-            Some(b.cross_q_gamma),
-            false,
-            1,
-            0,
-        );
-        self.linear(&b.cross_kv, image, &s.raw, keys);
-        self.heads(
-            &s.k,
-            c,
-            keys,
-            b.cross_kv.bias,
-            Some(b.cross_k_gamma),
-            false,
-            2,
-            0,
-        );
-        self.heads(&s.v, c, keys, b.cross_kv.bias, None, false, 2, 1);
-        self.attention(tokens, keys);
-        self.linear(&b.cross_out, &s.normalized, &s.raw, tokens);
-        self.residual(b, b.cross_out.bias, None, tokens);
+        if keys == 1 {
+            // A one-element softmax always returns its sole value. For one
+            // token, the heads layout is also a contiguous projection row.
+            self.linear(&b.cross_kv, image, &s.raw, 1);
+            self.heads(&s.v, c, 1, b.cross_kv.bias, None, false, 2, 1);
+            self.linear(&b.cross_out, &s.v, &s.raw, 1);
+            self.residual(b, b.cross_out.bias, None, tokens, true);
+        } else {
+            self.norm(c, 0, 0, b.cross_bias, b.cross_scale, tokens);
+            self.linear(&b.cross_q, &s.normalized, &s.raw, tokens);
+            self.heads(
+                &s.q,
+                c,
+                tokens,
+                b.cross_q.bias,
+                Some(b.cross_q_gamma),
+                false,
+                1,
+                0,
+            );
+            self.linear(&b.cross_kv, image, &s.raw, keys);
+            self.heads(
+                &s.k,
+                c,
+                keys,
+                b.cross_kv.bias,
+                Some(b.cross_k_gamma),
+                false,
+                2,
+                0,
+            );
+            self.heads(&s.v, c, keys, b.cross_kv.bias, None, false, 2, 1);
+            self.attention(tokens, keys);
+            self.linear(&b.cross_out, &s.normalized, &s.raw, tokens);
+            self.residual(b, b.cross_out.bias, None, tokens, false);
+        }
 
         self.norm(c, 1, b.modulation, 3 * width, 4 * width, tokens);
         self.linear(&b.up, &s.normalized, &s.raw, tokens);

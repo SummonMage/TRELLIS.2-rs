@@ -129,15 +129,23 @@ var<workgroup> scores: array<f32, QUERIES_128 * KEYS_128>;
 var<workgroup> maxima: array<f32, QUERIES_128 * 4u>;
 var<workgroup> exp_scores: array<f32, QUERIES_128 * KEYS_128>;
 
+// Resident transformer projections consume token-major rows directly.
+override ROW_OUTPUT: bool = false;
+
 @compute @workgroup_size(LANES_128)
-fn attend128(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+fn attend128(
+    @builtin(workgroup_id) block: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
     let query_index = block.x * QUERIES_128 + lane / VECTORS_128;
     let channel = lane % VECTORS_128;
     let dst = (block.y * dim.queries + query_index) * VECTORS_128 + channel;
+    let out = select(dst, (query_index * grid.y + block.y) * VECTORS_128 + channel, ROW_OUTPUT);
     let src = block.y * dim.keys * VECTORS_128;
     if dim.keys == 1u {
         if query_index < dim.queries {
-            output4[dst] = v4[src + channel];
+            output4[out] = v4[src + channel];
         }
         return;
     }
@@ -226,6 +234,6 @@ fn attend128(@builtin(workgroup_id) block: vec3<u32>, @builtin(local_invocation_
     }
 
     if query_index < dim.queries {
-        output4[dst] = result / mass;
+        output4[out] = result / mass;
     }
 }

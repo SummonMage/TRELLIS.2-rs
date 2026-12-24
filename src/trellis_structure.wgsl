@@ -92,20 +92,11 @@ fn heads(@builtin(workgroup_id) row: vec3<u32>, @builtin(local_invocation_index)
 }
 
 @compute @workgroup_size(128)
-fn rows(@builtin(global_invocation_id) id: vec3<u32>) {
-    let channel = id.x;
-    let token = id.y;
-    if channel >= p.a.x { return; }
-    dst[token * p.a.x + channel] =
-        src[(channel / p.a.y * p.a.z + token) * p.a.y + channel % p.a.y];
-}
-
-@compute @workgroup_size(128)
 fn residual(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if i >= p.a.x { return; }
     let offset = id.y * p.a.x + i;
-    var x = src[offset] + constants[p.b.x + i];
+    var x = src[select(offset, i, p.a.y != 0u)] + constants[p.b.x + i];
     if p.a.z != 0u {
         x *= constants[p.a.w + p.b.y + i] + modulation[p.b.y + i];
     }
