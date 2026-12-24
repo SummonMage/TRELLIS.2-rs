@@ -3,6 +3,7 @@
 
 use super::{Projector, Resident, Weights};
 use crate::{
+    generation::MAX_ATTENTION_TOKENS,
     gguf::{Gguf, Kind},
     q4::Matrix,
     sampler::{Conditioning, FlowEulerGuidanceIntervalSampler},
@@ -19,8 +20,8 @@ const CONTEXT: usize = 1024;
 const MLP: usize = 8192;
 const MAX_CHANNELS: usize = 32;
 const BLOCKS: usize = 30;
-const TOKENS: usize = 4096;
-const MAX_IMAGE: usize = 2048;
+const STRUCTURE_TOKENS: usize = 4096;
+const STRUCTURE_IMAGE_TOKENS: usize = 2048;
 
 // In addition to fixed activation buffers, reserve space for all immutable
 // coefficients, uniforms and one streamed block (not one per submission).
@@ -44,7 +45,33 @@ pub(crate) fn workspace(tokens: usize, image: usize) -> usize {
 }
 
 pub(crate) fn reserve() -> usize {
-    workspace(TOKENS, MAX_IMAGE)
+    workspace(STRUCTURE_TOKENS, STRUCTURE_IMAGE_TOKENS)
+}
+
+fn validate_dimensions(
+    tokens: usize,
+    channels: usize,
+    latent_len: usize,
+    feature_len: usize,
+) -> io::Result<usize> {
+    let image_tokens = feature_len / CONTEXT;
+    let (max_tokens, max_image_tokens) = match channels {
+        // The structure caller reserves a fixed workspace before image encoding.
+        8 => (STRUCTURE_TOKENS, STRUCTURE_IMAGE_TOKENS),
+        // Shape uses the actual workspace and the adapter limits checked below.
+        32 => (MAX_ATTENTION_TOKENS, MAX_ATTENTION_TOKENS),
+        _ => (0, 0),
+    };
+    if !(1..=max_tokens).contains(&tokens)
+        || latent_len != tokens * channels
+        || !(1..=max_image_tokens).contains(&image_tokens)
+        || feature_len != image_tokens * CONTEXT
+    {
+        return Err(invalid(format!(
+            "unsupported resident structure dimensions: {tokens} latent tokens × {channels} channels ({latent_len} elements), {image_tokens} image tokens ({feature_len} elements)"
+        )));
+    }
+    Ok(image_tokens)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -311,9 +338,16 @@ impl Scratch {
                     .limits()
                     .max_compute_workgroups_per_dimension as usize
         {
-            return Err(io::Error::other(
-                "structure workspace exceeds Vulkan binding limits",
-            ));
+            return Err(io::Error::other(format!(
+                "structure workspace exceeds Vulkan limits for {tokens} latent tokens and {image_tokens} image tokens: requires a {}-byte binding and {} workgroups per dimension (limits: {} bytes and {})",
+                raw * 4,
+                tokens.max(image_tokens),
+                projector.binding_limit(),
+                projector
+                    .device
+                    .limits()
+                    .max_compute_workgroups_per_dimension,
+            )));
         }
         let buffer = |elements: usize, usage| {
             projector.device.create_buffer(&wgpu::BufferDescriptor {
@@ -701,20 +735,13 @@ pub(crate) fn sample(
     mut block_finished: impl FnMut(),
 ) -> io::Result<()> {
     let tokens = coords.len();
-    let image_tokens = features.len() / CONTEXT;
-    if !(1..=TOKENS).contains(&tokens)
-        || !matches!(channels, 8 | 32)
-        || latent.len() != tokens * channels
-        || !(1..=MAX_IMAGE).contains(&image_tokens)
-        || features.len() != image_tokens * CONTEXT
-    {
-        return Err(invalid("unsupported resident structure dimensions"));
-    }
+    let image_tokens = validate_dimensions(tokens, channels, latent.len(), features.len())?;
     let required = workspace(tokens, image_tokens);
-    if required > budget.saturating_sub(weights.bytes()) {
-        return Err(io::Error::other(
-            "not enough VRAM for resident structure workspace",
-        ));
+    let available = budget.saturating_sub(weights.bytes());
+    if required > available {
+        return Err(io::Error::other(format!(
+            "not enough VRAM for resident structure workspace: {tokens} latent tokens and {image_tokens} image tokens need {required} bytes, {available} available"
+        )));
     }
     let device = &projector.device;
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -827,4 +854,44 @@ pub(crate) fn sample(
         latent.copy_from_slice(&working);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_shape_accepts_cascade_dimensions() {
+        // 1024px conditioning: 64×64 DINO patches, CLS and four register tokens.
+        let image_tokens = 64 * 64 + 5;
+        for tokens in [4096, 4097, 49_152, MAX_ATTENTION_TOKENS] {
+            assert_eq!(
+                validate_dimensions(tokens, 32, tokens * 32, image_tokens * CONTEXT).unwrap(),
+                image_tokens,
+            );
+        }
+        assert!(
+            validate_dimensions(
+                MAX_ATTENTION_TOKENS + 1,
+                32,
+                (MAX_ATTENTION_TOKENS + 1) * 32,
+                image_tokens * CONTEXT,
+            )
+            .is_err()
+        );
+        assert!(validate_dimensions(4097, 32, 4097 * 32 - 1, image_tokens * CONTEXT).is_err());
+        assert!(validate_dimensions(4097, 32, 4097 * 32, image_tokens * CONTEXT + 1).is_err());
+    }
+
+    #[test]
+    fn resident_structure_stays_within_its_fixed_reservation() {
+        let tokens = STRUCTURE_TOKENS;
+        let image = STRUCTURE_IMAGE_TOKENS;
+        assert_eq!(
+            validate_dimensions(tokens, 8, tokens * 8, image * CONTEXT).unwrap(),
+            image,
+        );
+        assert!(validate_dimensions(tokens + 1, 8, (tokens + 1) * 8, image * CONTEXT).is_err());
+        assert!(validate_dimensions(tokens, 8, tokens * 8, (image + 1) * CONTEXT).is_err());
+    }
 }

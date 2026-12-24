@@ -36,7 +36,7 @@ use CHECKPOINTS as MODELS;
 
 const CASCADE_TOKEN_LIMIT: usize = 49_152;
 // The Vulkan attention API stores each token axis in 16 bits.
-const MAX_ATTENTION_TOKENS: usize = u16::MAX as usize;
+pub(crate) const MAX_ATTENTION_TOKENS: usize = u16::MAX as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
