@@ -1,23 +1,26 @@
-use std::{env, error::Error, fs, io, path::Path, time::Instant};
+use std::{env, error::Error, fs, io, path::Path, sync::atomic::AtomicBool, time::Instant};
 
 use trellis2::{
     attention::AttentionShape,
     dino_encoder::DinoEncoder,
+    generation,
     gguf::{Gguf, Kind},
     gpu::{self, Vulkan},
     input, mesh,
     q4::Matrix,
-    shape_decoder::ShapeDecoder,
     ss_decoder::SparseStructureDecoder,
-    structure_flow::{Flow, Stage, denormalize_shape, structure_coords},
+    structure_flow::{Flow, Stage, structure_coords},
 };
 
 const USAGE: &str = "\
 trellis2 adapters
 trellis2 encode-dino <dinov3.gguf> <masked.png> <features.f32le> [--size 512|1024] [--adapter <index>]
 trellis2 sample-structure <models-dir> <features.f32le> <coords.i32le> [--seed <u32>] [--steps <count>] [--adapter <index>]
-trellis2 generate-512 <models-dir> <masked.png> <out.glb> [--seed <u32>] [--steps <count>] [--adapter <index>]
+trellis2 generate-512 <models-dir> <masked.png> <out.glb> [--seed <u32>] [--steps <count>] [--adapter <index>] [--vram-mib <mib>]
 trellis2 verify-q4 <model.gguf> <tensor> [--adapter <index>] [--allow-software]";
+
+const MIB: usize = 1024 * 1024;
+const DEFAULT_VRAM_MIB: usize = 8192;
 
 fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, USAGE)
@@ -27,13 +30,18 @@ struct GenerationOptions {
     seed: u32,
     steps: usize,
     adapter: Option<usize>,
+    vram_bytes: usize,
 }
 
 impl GenerationOptions {
-    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, Box<dyn Error>> {
+    fn parse(
+        mut args: impl Iterator<Item = std::ffi::OsString>,
+        allow_vram: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut seed = None;
         let mut steps = None;
         let mut adapter = None;
+        let mut vram_mib = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(usage)?;
             let value = value.to_str().ok_or_else(usage)?;
@@ -41,6 +49,9 @@ impl GenerationOptions {
                 Some("--seed") if seed.is_none() => seed = Some(value.parse()?),
                 Some("--steps") if steps.is_none() => steps = Some(value.parse()?),
                 Some("--adapter") if adapter.is_none() => adapter = Some(value.parse()?),
+                Some("--vram-mib") if allow_vram && vram_mib.is_none() => {
+                    vram_mib = Some(value.parse::<usize>()?);
+                }
                 _ => return Err(usage().into()),
             }
         }
@@ -48,10 +59,17 @@ impl GenerationOptions {
         if steps == 0 {
             return Err(io::Error::other("--steps must be positive").into());
         }
+        let vram_bytes = vram_mib
+            .unwrap_or(DEFAULT_VRAM_MIB)
+            .checked_mul(MIB)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--vram-mib is too large")
+            })?;
         Ok(Self {
             seed: seed.unwrap_or(42),
             steps,
             adapter,
+            vram_bytes,
         })
     }
 }
@@ -132,7 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let models = PathBuf::from(args.next().ok_or_else(usage)?);
             let features = args.next().ok_or_else(usage)?;
             let output = args.next().ok_or_else(usage)?;
-            let options = GenerationOptions::parse(args)?;
+            let options = GenerationOptions::parse(args, false)?;
             let features = fs::read(features)?;
             if features.is_empty() || !features.len().is_multiple_of(4 * 1024) {
                 return Err(
@@ -171,63 +189,29 @@ fn main() -> Result<(), Box<dyn Error>> {
             let image = args.next().ok_or_else(usage)?;
             let output = args.next().ok_or_else(usage)?;
             let output = Path::new(&output);
-            let options = GenerationOptions::parse(args)?;
-            let gpu = Vulkan::open(options.adapter, false)?;
+            let options = GenerationOptions::parse(args, true)?;
+            let gpu = (options.vram_bytes != 0)
+                .then(|| Vulkan::open(options.adapter, false))
+                .transpose()?;
             let start = Instant::now();
-            let image = input::load_masked(image, 512).map_err(io::Error::other)?;
-            let embedding = DinoEncoder::load(models.join("dinov3.gguf"))?.forward(
+            let image = image::open(image)?.into_rgba8();
+            let generated = generation::generate(
+                models,
                 &image,
-                |m, x| gpu.project(m, x),
-                |q, k, v, heads, tokens, channels| {
-                    gpu.attention(
-                        AttentionShape {
-                            heads,
-                            query_tokens: tokens,
-                            key_tokens: tokens,
-                            channels,
-                        },
-                        q,
-                        k,
-                        v,
-                    )
+                generation::Options {
+                    resolution: generation::Resolution::R512,
+                    seed: options.seed,
+                    steps: options.steps,
+                    gpu: gpu.as_ref(),
+                    vram_bytes: options.vram_bytes,
+                },
+                &AtomicBool::new(false),
+                |_, message, percent| match percent {
+                    Some(percent) => eprintln!("{message} ({percent}%) at {:.2?}", start.elapsed()),
+                    None => eprintln!("{message} at {:.2?}", start.elapsed()),
                 },
             )?;
-            let features = embedding.flatten_all()?.to_vec1::<f32>()?;
-            if !features.iter().all(|x| x.is_finite()) {
-                return Err(io::Error::other("non-finite DINOv3 output").into());
-            }
-            eprintln!(
-                "DINOv3 encoded on {} in {:.2?}",
-                gpu.info().name,
-                start.elapsed()
-            );
-            let coords = sample_structure(models, &features, &options, &gpu)?;
-            eprintln!(
-                "Sparse structure: {} active voxels at {:.2?}",
-                coords.len(),
-                start.elapsed()
-            );
-            if coords.is_empty() {
-                return Err(io::Error::other("sparse structure is empty").into());
-            }
-            let mut latent =
-                trellis2::seeded_shape_noise(options.seed, coords.len() * Stage::Shape.channels());
-            Flow::load(models.join("shape_flow_512.gguf"), Stage::Shape)?.sample(
-                &mut latent,
-                &coords,
-                &features,
-                &Stage::Shape.sampler(options.steps),
-                |m, x| gpu.project(m, x),
-                |shape, q, k, v| gpu.attention(shape, q, k, v),
-            )?;
-            eprintln!("Shape latent sampled at {:.2?}", start.elapsed());
-            denormalize_shape(&mut latent)?;
-            let decoded = ShapeDecoder::load(models.join("shape_dec.gguf"))?.decode(
-                &latent,
-                &coords,
-                |m, x| gpu.project(m, x),
-            )?;
-            let mesh = mesh::dual_grid_to_mesh(&decoded.coords, &decoded.feats7, 512)?;
+            let mesh = generated.mesh;
             mesh::write_glb(output, &mesh)?;
             println!(
                 "Wrote {} vertices and {} triangles to {} in {:.2?}",
@@ -322,4 +306,55 @@ fn sample_structure(
         |shape, q, k, v| gpu.attention(shape, q, k, v),
     )?;
     SparseStructureDecoder::load(models.join("ss_dec.gguf"))?.decode(&latent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str], allow_vram: bool) -> Result<GenerationOptions, Box<dyn Error>> {
+        GenerationOptions::parse(
+            args.iter().copied().map(std::ffi::OsString::from),
+            allow_vram,
+        )
+    }
+
+    #[test]
+    fn generation_option_defaults_and_overrides() {
+        let defaults = parse(&[], true).unwrap();
+        assert_eq!(defaults.seed, 42);
+        assert_eq!(defaults.steps, 12);
+        assert_eq!(defaults.adapter, None);
+        assert_eq!(defaults.vram_bytes, 8192 * MIB);
+
+        let configured = parse(
+            &[
+                "--seed",
+                "7",
+                "--steps",
+                "3",
+                "--adapter",
+                "1",
+                "--vram-mib",
+                "24",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(configured.seed, 7);
+        assert_eq!(configured.steps, 3);
+        assert_eq!(configured.adapter, Some(1));
+        assert_eq!(configured.vram_bytes, 24 * MIB);
+        assert_eq!(parse(&["--vram-mib", "0"], true).unwrap().vram_bytes, 0);
+    }
+
+    #[test]
+    fn invalid_generation_options_are_rejected() {
+        assert!(parse(&["--steps", "0"], true).is_err());
+        assert!(parse(&["--vram-mib"], true).is_err());
+        assert!(parse(&["--vram-mib", "-1"], true).is_err());
+        assert!(parse(&["--vram-mib", "1", "--vram-mib", "0"], true).is_err());
+        assert!(parse(&["--vram-mib", &usize::MAX.to_string()], true).is_err());
+        assert!(parse(&["--vram-mib", "0"], false).is_err());
+    }
 }

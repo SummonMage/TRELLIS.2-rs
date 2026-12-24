@@ -57,8 +57,14 @@ cargo run --release --locked -- generate-512 /path/to/models masked.png mesh.glb
 ```
 
 The input needs an alpha mask. The default seed is 42; each flow uses 12 Euler
-steps. The GLB contains raw dual-grid triangles without simplification, hole
-filling, or textures.
+steps. The GLB contains dual-grid triangles; small pinholes are capped without
+simplifying the mesh or adding textures.
+
+`generate-512` runs the shared Rust generation pipeline. Use `--seed <u32>` or
+`--steps <count>` to override the defaults and `--adapter <index>` to select a
+Vulkan device. `--vram-mib <mib>` sets the application's GPU allocation budget
+in MiB (default: 8192). It does not reserve VRAM or cap driver-reported usage.
+Pass `--vram-mib 0` for CPU-only generation; no Vulkan adapter is opened.
 
 ### Verified 512³ generation
 
@@ -80,7 +86,7 @@ Set `TRELLIS_ADAPTER` for hardware tests or pass `--adapter <index>` to
 
 The known-good end-to-end reference is
 [`trellis.cpp` v0.8.1](https://github.com/pwilkin/trellis.cpp/tree/v0.8.1). It
-is not a build or runtime dependency. The 1024 geometry / 512 texture preset
-and Studio integration are not implemented.
+is not a build or runtime dependency. The CLI currently exposes only untextured
+512³ generation.
 
 [weights]: https://huggingface.co/ilintar/trellis2-gguf/tree/b351a711f70feb136c98297c501a69b28586e594/q4
