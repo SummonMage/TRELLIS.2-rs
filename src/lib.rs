@@ -1,6 +1,8 @@
 pub mod attention;
 pub mod dino;
 pub mod dino_encoder;
+pub mod generation;
+mod generation_mesh;
 pub mod gguf;
 pub mod gpu;
 pub mod input;
@@ -14,6 +16,10 @@ pub mod ss_block;
 pub mod ss_decoder;
 pub mod structure_flow;
 pub mod timestep;
+mod trellis_gpu_attention;
+mod trellis_gpu_weights;
+mod trellis_shape_decoder;
+mod trellis_structure_decoder;
 
 pub fn seeded_noise(seed: u32, elements: usize) -> Vec<f32> {
     noise::Noise::new(seed).latent(elements)
