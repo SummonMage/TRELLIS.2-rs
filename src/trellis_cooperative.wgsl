@@ -14,6 +14,7 @@ struct Dimensions {
 @group(0) @binding(3) var<uniform> dims: Dimensions;
 @group(0) @binding(4) var<storage, read> neighbors: array<u32>;
 
+@group(0) @binding(5) var<storage, read_write> expanded_weights: array<u32>;
 override expanded: bool = false;
 var<workgroup> lhs: array<f16, 256>;
 var<workgroup> rhs: array<f16, 256>;
@@ -38,9 +39,6 @@ fn write_result(lane: u32, tile: vec3<u32>, acc: coop_mat16x16<f32, C>, rows: u3
 }
 
 fn q4(k: u32, col: u32) -> f32 {
-    if expanded {
-        return bitcast<f32>(weights[k * dims.outputs + col]);
-    }
     let offset = (col * dims.first + k / 32u) * 18u;
     let scales = unpack2x16float(weights[offset / 4u]);
     let scale = scales[(offset % 4u) / 2u];
@@ -51,6 +49,19 @@ fn q4(k: u32, col: u32) -> f32 {
 }
 
 // A Q4 block covers 32 input channels. Stage both matrix tiles before
+@compute @workgroup_size(64)
+fn expand_half(@builtin(global_invocation_id) pos: vec3<u32>) {
+    let col = pos.x * 2u;
+    if col < dims.outputs {
+        var hi = 0.0;
+        if col + 1u < dims.outputs {
+            hi = q4(pos.y, col + 1u);
+        }
+        expanded_weights[pos.y * ((dims.outputs + 1u) / 2u) + pos.x] =
+            pack2x16float(vec2<f32>(q4(pos.y, col), hi));
+    }
+}
+
 // multiplying, so the wave only synchronizes once per Q4 block in each
 // direction, while retaining the original f16 inputs and f32 accumulator.
 var<workgroup> project_lhs: array<f16, 512>;
@@ -70,11 +81,18 @@ fn project(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) ti
                 let index = row * depth + start + i % 16u;
                 a = vec2<f32>(bitcast<f32>(input[index]), bitcast<f32>(input[index + 16u]));
             }
-            if col < dims.outputs {
-                let channel = i / 16u;
-                if expanded {
-                    b = vec2<f32>(q4(start + channel, col), q4(start + channel + 16u, col));
-                } else {
+            if expanded {
+                // One lane loads both adjacent columns from each packed word.
+                let stride = (dims.outputs + 1u) / 2u;
+                let pair = tile.x * 8u + i % 8u;
+                if pair < stride {
+                    b = unpack2x16float(weights[(start + i / 8u) * stride + pair]);
+                }
+                project_rhs[2u * i] = f16(b.x);
+                project_rhs[2u * i + 1u] = f16(b.y);
+            } else {
+                if col < dims.outputs {
+                    let channel = i / 16u;
                     let offset = (col * dims.first + start / 32u) * 18u;
                     let scale = unpack2x16float(weights[offset / 4u])[(offset % 4u) / 2u];
                     let byte = offset + 2u + channel;
@@ -85,8 +103,6 @@ fn project(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) ti
             }
             project_lhs[i] = f16(a.x);
             project_lhs[256u + i] = f16(a.y);
-            project_rhs[i] = f16(b.x);
-            project_rhs[256u + i] = f16(b.y);
         }
         workgroupBarrier();
         let a0 = coopLoadT<coop_mat16x16<f16, A>>(&project_lhs[0], 16u);
@@ -113,6 +129,8 @@ fn convolution(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id
     for (var tap = 0u; tap < 27u; tap++) {
         for (var start = 0u; start < channels; start += 16u) {
             for (var i = lane; i < 128u; i += 64u) {
+                project_rhs[i] = f16(b.x);
+                project_rhs[256u + i] = f16(b.y);
                 let row = tile.y * 16u + i / 8u;
                 let pair = tile.x * 8u + i % 8u;
                 let ai = start + (i % 8u) * 2u;

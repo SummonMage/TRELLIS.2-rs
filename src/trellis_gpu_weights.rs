@@ -28,6 +28,7 @@ pub(super) struct Projector {
 struct Cooperative {
     packed: wgpu::ComputePipeline,
     expanded: wgpu::ComputePipeline,
+    expand: wgpu::ComputePipeline,
     convolution: wgpu::ComputePipeline,
 }
 
@@ -207,6 +208,7 @@ impl Projector {
             .flatten();
         Ok(Self {
             device,
+                    expand: pipeline(&shader, "expand_half", &[]),
             queue,
             packed_scalar,
             packed_tiled,
@@ -253,14 +255,38 @@ impl Projector {
             });
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.expand.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
+    fn expansion(&self, inputs: usize, outputs: usize) -> Option<(usize, [usize; 2])> {
+        // Cooperative multiplication already rounds each weight to FP16.
+        // Pad odd output rows to a whole u32 so each expansion lane owns its word.
+        let (row_bytes, groups) = if self.cooperative.is_some() {
+            (
+                outputs.div_ceil(2).checked_mul(4)?,
+                [outputs.div_ceil(128), inputs],
+            )
+        } else {
+            (outputs.checked_mul(4)?, [inputs.div_ceil(64), outputs])
+        };
+        let size = inputs.checked_mul(row_bytes)?;
+        let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
+        (size <= self.binding_limit() && groups.iter().all(|&n| n <= dispatch))
+            .then_some((size, groups))
+    }
+
                     resource: packed.as_entire_binding(),
+        let (_, groups) = self
+            .expansion(matrix.inputs(), matrix.outputs())
+            .expect("planned expansion");
+        let (pipeline, output_binding) = self
+            .cooperative
+            .as_ref()
+            .map_or((&self.expand, 2), |cooperative| (&cooperative.expand, 5));
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: output_binding,
                     resource: output.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
@@ -272,13 +298,9 @@ impl Projector {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.expand);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(
-                matrix.inputs().div_ceil(64) as u32,
-                matrix.outputs() as u32,
-                1,
-            );
+            pass.dispatch_workgroups(groups[0] as u32, groups[1] as u32, 1);
         }
         self.queue.submit([encoder.finish()]);
         output
@@ -319,29 +341,32 @@ impl Projector {
             resource: entries[i].as_entire_binding(),
         });
         let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
-        let (pipeline, cols, rows) =
-            if let Some(matrix_pipeline) = self.cooperative.as_ref().filter(|_| batch >= 16) {
-                let kernel = if weights.expanded {
-                    &matrix_pipeline.expanded
-                } else {
-                    &matrix_pipeline.packed
-                };
-                (kernel, matrix.outputs().div_ceil(16), batch.div_ceil(16))
-            } else if weights.expanded {
-                (
-                    &self.expanded_pipeline,
-                    matrix.outputs().div_ceil(32),
-                    batch.div_ceil(32),
-                )
-            } else if batch >= 8 || matrix.outputs() > dispatch {
-                (
-                    &self.packed_tiled,
-                    matrix.outputs().div_ceil(32),
-                    batch.div_ceil(16),
-                )
+        let (pipeline, cols, rows) = if let Some(matrix_pipeline) = self
+            .cooperative
+            .as_ref()
+            .filter(|_| batch >= 16 || weights.expanded)
+        {
+            let kernel = if weights.expanded {
+                &matrix_pipeline.expanded
             } else {
-                (&self.packed_scalar, matrix.outputs(), batch)
+                &matrix_pipeline.packed
             };
+            (kernel, matrix.outputs().div_ceil(16), batch.div_ceil(16))
+        } else if weights.expanded {
+            (
+                &self.expanded_pipeline,
+                matrix.outputs().div_ceil(32),
+                batch.div_ceil(32),
+            )
+        } else if batch >= 8 || matrix.outputs() > dispatch {
+            (
+                &self.packed_tiled,
+                matrix.outputs().div_ceil(32),
+                batch.div_ceil(16),
+            )
+        } else {
+            (&self.packed_scalar, matrix.outputs(), batch)
+        };
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
@@ -405,7 +430,6 @@ impl Projector {
         // Flow borrows these immutable linear weights from its own checkpoint
         // allocations. Exclude temporary timestep weights and non-linear tensors.
         let binding = self.binding_limit();
-        let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
         let mut layers: Vec<_> = gguf
             .tensors()
             .iter()
@@ -425,13 +449,9 @@ impl Projector {
                     usize::try_from(*inputs).ok()?,
                     usize::try_from(*outputs).ok()?,
                 );
-                let dense = inputs.checked_mul(outputs)?.checked_mul(4)?;
-                let packed = (dense / 128 * 18).next_multiple_of(4);
+                let packed = (inputs.checked_mul(outputs)? / 32 * 18).next_multiple_of(4);
                 (packed != 0 && packed <= binding).then(|| {
-                    let dense = (dense <= binding
-                        && outputs <= dispatch
-                        && inputs.div_ceil(64) <= dispatch)
-                        .then_some(dense);
+                    let dense = self.expansion(inputs, outputs).map(|(size, _)| size);
                     (name.clone(), inputs, outputs, LayerSize { packed, dense })
                 })
             })
@@ -528,20 +548,21 @@ impl Projector {
         let packed_size = data.len().next_multiple_of(4);
         let cached = weights.buffers.get(&key);
         let other = weights.bytes - cached.map_or(0, |entry| entry.buffer.size() as usize);
-        let dense_size = matrix.inputs() * matrix.outputs() * 4;
-        let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
-        let expand = cached.is_none()
-            && budget >= EXPANDED_BUDGET
-            && dense_size <= self.binding_limit()
-            && matrix.outputs() <= dispatch
-            && matrix.inputs().div_ceil(64) <= dispatch
-            && other + dense_size <= resident_limit
-            && self.rows(
-                budget.saturating_sub(other + packed_size + 16),
-                matrix,
-                dense_size,
-            ) != 0;
-        let size = cached.map_or(if expand { dense_size } else { packed_size }, |entry| {
+        let expanded_size = self
+            .expansion(matrix.inputs(), matrix.outputs())
+            .map(|(size, _)| size)
+            .filter(|&size| {
+                cached.is_none()
+                    && budget >= EXPANDED_BUDGET
+                    && other + size <= resident_limit
+                    && self.rows(
+                        budget.saturating_sub(other + packed_size + 16),
+                        matrix,
+                        size,
+                    ) != 0
+            });
+        let expand = expanded_size.is_some();
+        let size = cached.map_or(expanded_size.unwrap_or(packed_size), |entry| {
             entry.buffer.size() as usize
         });
         let batch = matrix.batch_size(x)?;
@@ -710,9 +731,15 @@ mod tests {
                 flows.push(weights);
             }
             assert!(total <= limit);
-            // 15 GiB is larger than all supported weights in the three flows.
+            // Large budgets need not fill: all three checkpoints can already be
+            // resident, and cooperative projections use half the expanded storage.
+            let saturation_floor = if projector.cooperative.is_some() {
+                7 << 30
+            } else {
+                14 << 30
+            };
             assert!(
-                total >= (limit - (64 << 20)).min(14 << 30),
+                total >= (limit - (64 << 20)).min(saturation_floor),
                 "{gib} GiB: {total} bytes"
             );
             eprintln!("{gib} GiB resident limit: {total} actual checkpoint bytes");
@@ -748,7 +775,12 @@ mod tests {
             .stage_flow(&checkpoint, &mut weights, limit, || Ok(()))
             .unwrap();
         let bytes = weights.bytes();
-        assert!((4 << 30..=limit).contains(&bytes), "{bytes}");
+        let minimum = if projector.cooperative.is_some() {
+            2
+        } else {
+            4
+        } << 30;
+        assert!((minimum..=limit).contains(&bytes), "{bytes}");
         let staged = weights.staged.len();
         let layer = &weights.staged[0];
         let (inputs, outputs) = (layer.inputs, layer.outputs);
@@ -803,7 +835,14 @@ mod tests {
         for (budget, bytes) in [
             (low, 0),
             (high, size),
-            (EXPANDED_BUDGET, inputs * outputs * 4),
+            (
+                EXPANDED_BUDGET,
+                if projector.cooperative.is_some() {
+                    inputs * outputs.div_ceil(2) * 4
+                } else {
+                    inputs * outputs * 4
+                },
+            ),
         ] {
             let mut weights = Weights::default();
             for _ in 0..2 {
