@@ -441,15 +441,7 @@ impl<'a> Record<'a> {
             }
         };
         let (pipeline, rows, cols) = if let Some(matrix) = &self.projector.cooperative {
-            (
-                if resident.expanded {
-                    &matrix.expanded
-                } else {
-                    &matrix.packed
-                },
-                16,
-                16,
-            )
+            (matrix.projection(resident.expanded, layer.output), 16, 16)
         } else if resident.expanded {
             (&self.projector.expanded_pipeline, 32, 32)
         } else {

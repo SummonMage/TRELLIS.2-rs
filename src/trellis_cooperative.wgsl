@@ -9,12 +9,13 @@ struct Dimensions {
 }
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(0) var<storage, read> half_weights: array<f16>;
 @group(0) @binding(1) var<storage, read> input: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: array<f32>;
 @group(0) @binding(3) var<uniform> dims: Dimensions;
 @group(0) @binding(4) var<storage, read> neighbors: array<u32>;
-
 @group(0) @binding(5) var<storage, read_write> expanded_weights: array<u32>;
+
 override expanded: bool = false;
 var<workgroup> lhs: array<f16, 256>;
 var<workgroup> rhs: array<f16, 256>;
@@ -48,7 +49,6 @@ fn q4(k: u32, col: u32) -> f32 {
     return scale * f32(i32(q) - 8);
 }
 
-// A Q4 block covers 32 input channels. Stage both matrix tiles before
 @compute @workgroup_size(64)
 fn expand_half(@builtin(global_invocation_id) pos: vec3<u32>) {
     let col = pos.x * 2u;
@@ -62,10 +62,41 @@ fn expand_half(@builtin(global_invocation_id) pos: vec3<u32>) {
     }
 }
 
+// A Q4 block covers 32 input channels. Stage both matrix tiles before
 // multiplying, so the wave only synchronizes once per Q4 block in each
 // direction, while retaining the original f16 inputs and f32 accumulator.
 var<workgroup> project_lhs: array<f16, 512>;
 var<workgroup> project_rhs: array<f16, 512>;
+
+// Full output tiles with aligned rows can load the resident FP16 matrix
+// directly. Keep shared-memory staging for packed Q4 and partial columns.
+@compute @workgroup_size(64)
+fn project_aligned(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) tile: vec3<u32>) {
+    let depth = dims.first * 32u;
+    var acc = coopLoadT<coop_mat16x16<f32, C>>(&result[0], 16u);
+    for (var start = 0u; start < depth; start += 32u) {
+        for (var i = lane; i < 256u; i += 64u) {
+            let row = tile.y * 16u + i / 16u;
+            var a = vec2<f32>(0.0);
+            if row < dims.third {
+                let index = row * depth + start + i % 16u;
+                a = vec2<f32>(bitcast<f32>(input[index]), bitcast<f32>(input[index + 16u]));
+            }
+            project_lhs[i] = f16(a.x);
+            project_lhs[256u + i] = f16(a.y);
+        }
+        workgroupBarrier();
+        let b_index = start * dims.outputs + tile.x * 16u;
+        let a0 = coopLoadT<coop_mat16x16<f16, A>>(&project_lhs[0], 16u);
+        let b0 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index], dims.outputs);
+        acc = coopMultiplyAdd(a0, b0, acc);
+        let a1 = coopLoadT<coop_mat16x16<f16, A>>(&project_lhs[256], 16u);
+        let b1 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index + 16u * dims.outputs], dims.outputs);
+        acc = coopMultiplyAdd(a1, b1, acc);
+        workgroupBarrier();
+    }
+    write_result(lane, tile, acc, dims.third);
+}
 
 @compute @workgroup_size(64)
 fn project(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) tile: vec3<u32>) {
@@ -100,6 +131,8 @@ fn project(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) ti
                     b = scale * vec2<f32>(f32(i32(packed & 15u) - 8),
                                           f32(i32((packed >> 4u) & 15u) - 8));
                 }
+                project_rhs[i] = f16(b.x);
+                project_rhs[256u + i] = f16(b.y);
             }
             project_lhs[i] = f16(a.x);
             project_lhs[256u + i] = f16(a.y);
@@ -129,8 +162,6 @@ fn convolution(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id
     for (var tap = 0u; tap < 27u; tap++) {
         for (var start = 0u; start < channels; start += 16u) {
             for (var i = lane; i < 128u; i += 64u) {
-                project_rhs[i] = f16(b.x);
-                project_rhs[256u + i] = f16(b.y);
                 let row = tile.y * 16u + i / 8u;
                 let pair = tile.x * 8u + i % 8u;
                 let ai = start + (i % 8u) * 2u;

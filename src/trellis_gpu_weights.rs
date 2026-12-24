@@ -28,8 +28,21 @@ pub(super) struct Projector {
 struct Cooperative {
     packed: wgpu::ComputePipeline,
     expanded: wgpu::ComputePipeline,
+    aligned: Option<wgpu::ComputePipeline>,
     expand: wgpu::ComputePipeline,
     convolution: wgpu::ComputePipeline,
+}
+
+impl Cooperative {
+    fn projection(&self, expanded: bool, outputs: usize) -> &wgpu::ComputePipeline {
+        if !expanded {
+            &self.packed
+        } else if outputs.is_multiple_of(16) {
+            self.aligned.as_ref().unwrap_or(&self.expanded)
+        } else {
+            &self.expanded
+        }
+    }
 }
 
 #[derive(Default)]
@@ -192,15 +205,24 @@ impl Projector {
                         include_str!("trellis_cooperative.wgsl").into(),
                     ),
                 });
-                let kernels = Cooperative {
+                let mut kernels = Cooperative {
                     packed: pipeline(&shader, "project", &[]),
                     expanded: pipeline(&shader, "project", &[("expanded", 1.0)]),
+                    aligned: None,
+                    expand: pipeline(&shader, "expand_half", &[]),
                     convolution: pipeline(&shader, "convolution", &[]),
                 };
                 if let Some(err) = block_on(scope.pop()) {
                     eprintln!("TRELLIS cooperative matrix unavailable: {err}");
                     None
                 } else {
+                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let aligned = pipeline(&shader, "project_aligned", &[]);
+                    if let Some(err) = block_on(scope.pop()) {
+                        eprintln!("TRELLIS direct FP16 matrix loads unavailable: {err}");
+                    } else {
+                        kernels.aligned = Some(aligned);
+                    }
                     eprintln!("TRELLIS Vulkan cooperative matrix enabled");
                     Some(kernels)
                 }
@@ -208,7 +230,6 @@ impl Projector {
             .flatten();
         Ok(Self {
             device,
-                    expand: pipeline(&shader, "expand_half", &[]),
             queue,
             packed_scalar,
             packed_tiled,
@@ -238,7 +259,31 @@ impl Projector {
             .min(dispatch * 16)
     }
 
+    fn expansion(&self, inputs: usize, outputs: usize) -> Option<(usize, [usize; 2])> {
+        // Cooperative multiplication already rounds each weight to FP16.
+        // Pad odd output rows to a whole u32 so each expansion lane owns its word.
+        let (row_bytes, groups) = if self.cooperative.is_some() {
+            (
+                outputs.div_ceil(2).checked_mul(4)?,
+                [outputs.div_ceil(128), inputs],
+            )
+        } else {
+            (outputs.checked_mul(4)?, [inputs.div_ceil(64), outputs])
+        };
+        let size = inputs.checked_mul(row_bytes)?;
+        let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
+        (size <= self.binding_limit() && groups.iter().all(|&n| n <= dispatch))
+            .then_some((size, groups))
+    }
+
     fn expand(&self, matrix: &Matrix<'_>, packed: &Buffer, size: usize) -> Buffer {
+        let (_, groups) = self
+            .expansion(matrix.inputs(), matrix.outputs())
+            .expect("planned expansion");
+        let (pipeline, output_binding) = self
+            .cooperative
+            .as_ref()
+            .map_or((&self.expand, 2), |cooperative| (&cooperative.expand, 5));
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("TRELLIS expanded weights"),
             size: size as u64,
@@ -259,31 +304,7 @@ impl Projector {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-    fn expansion(&self, inputs: usize, outputs: usize) -> Option<(usize, [usize; 2])> {
-        // Cooperative multiplication already rounds each weight to FP16.
-        // Pad odd output rows to a whole u32 so each expansion lane owns its word.
-        let (row_bytes, groups) = if self.cooperative.is_some() {
-            (
-                outputs.div_ceil(2).checked_mul(4)?,
-                [outputs.div_ceil(128), inputs],
-            )
-        } else {
-            (outputs.checked_mul(4)?, [inputs.div_ceil(64), outputs])
-        };
-        let size = inputs.checked_mul(row_bytes)?;
-        let dispatch = self.device.limits().max_compute_workgroups_per_dimension as usize;
-        (size <= self.binding_limit() && groups.iter().all(|&n| n <= dispatch))
-            .then_some((size, groups))
-    }
-
                     resource: packed.as_entire_binding(),
-        let (_, groups) = self
-            .expansion(matrix.inputs(), matrix.outputs())
-            .expect("planned expansion");
-        let (pipeline, output_binding) = self
-            .cooperative
-            .as_ref()
-            .map_or((&self.expand, 2), |cooperative| (&cooperative.expand, 5));
                 },
                 wgpu::BindGroupEntry {
                     binding: output_binding,
@@ -346,11 +367,7 @@ impl Projector {
             .as_ref()
             .filter(|_| batch >= 16 || weights.expanded)
         {
-            let kernel = if weights.expanded {
-                &matrix_pipeline.expanded
-            } else {
-                &matrix_pipeline.packed
-            };
+            let kernel = matrix_pipeline.projection(weights.expanded, matrix.outputs());
             (kernel, matrix.outputs().div_ceil(16), batch.div_ceil(16))
         } else if weights.expanded {
             (
@@ -816,7 +833,15 @@ mod tests {
     fn resident_projection_matches_cpu_and_reuses_weights() {
         let gpu = Vulkan::open(None, false).unwrap();
         let projector = Projector::open(gpu.info()).unwrap();
-        let (inputs, outputs, rows) = (96, 33, 35);
+        // Exercise odd output strides as well as direct FP16 loads with
+        // aligned columns and a partial final tile of activation rows.
+        for outputs in [33, 48] {
+            check_resident_projection(&projector, outputs);
+        }
+    }
+
+    fn check_resident_projection(projector: &Projector, outputs: usize) {
+        let (inputs, rows) = (96, 35);
         let mut data = Vec::new();
         for block in 0..inputs / 32 * outputs {
             data.extend_from_slice(&[0, 0x30 + (block % 6) as u8]);
