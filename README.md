@@ -66,6 +66,19 @@ Vulkan device. `--vram-mib <mib>` sets the application's GPU allocation budget
 in MiB (default: 8192). It does not reserve VRAM or cap driver-reported usage.
 Pass `--vram-mib 0` for CPU-only generation; no Vulkan adapter is opened.
 
+For an untextured mesh targeting 2048³, use the same options with
+`generate-2048`:
+
+```sh
+cargo run --release --locked -- generate-2048 /path/to/models masked.png mesh.glb
+```
+
+The cascade reuses the 512 shape stage, then uses 1024 image conditioning
+and `shape_flow_1024.gguf` for the finer latent grid. If that grid reaches
+49,152 unique shape tokens, the cascade tries smaller grids in steps of 128
+down to 1024³, which can accept up to 65,535 tokens. Generation reports the
+actual grid used.
+
 ### Verified 512³ generation
 
 On Windows with a GeForce GTX 1080 (8 GB, NVIDIA driver 582.66), a release
@@ -86,7 +99,6 @@ Set `TRELLIS_ADAPTER` for hardware tests or pass `--adapter <index>` to
 
 The known-good end-to-end reference is
 [`trellis.cpp` v0.8.1](https://github.com/pwilkin/trellis.cpp/tree/v0.8.1). It
-is not a build or runtime dependency. The CLI currently exposes only untextured
-512³ generation.
+is not a build or runtime dependency. The CLI exports untextured meshes.
 
 [weights]: https://huggingface.co/ilintar/trellis2-gguf/tree/b351a711f70feb136c98297c501a69b28586e594/q4

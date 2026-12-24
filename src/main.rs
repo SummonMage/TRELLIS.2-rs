@@ -17,6 +17,7 @@ trellis2 adapters
 trellis2 encode-dino <dinov3.gguf> <masked.png> <features.f32le> [--size 512|1024] [--adapter <index>]
 trellis2 sample-structure <models-dir> <features.f32le> <coords.i32le> [--seed <u32>] [--steps <count>] [--adapter <index>]
 trellis2 generate-512 <models-dir> <masked.png> <out.glb> [--seed <u32>] [--steps <count>] [--adapter <index>] [--vram-mib <mib>]
+trellis2 generate-2048 <models-dir> <masked.png> <out.glb> [--seed <u32>] [--steps <count>] [--adapter <index>] [--vram-mib <mib>]
 trellis2 verify-q4 <model.gguf> <tensor> [--adapter <index>] [--allow-software]";
 
 const MIB: usize = 1024 * 1024;
@@ -183,7 +184,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start.elapsed()
             );
         }
-        Some("generate-512") => {
+        Some(command @ ("generate-512" | "generate-2048")) => {
+            let resolution = if command == "generate-2048" {
+                generation::Resolution::R2048
+            } else {
+                generation::Resolution::R512
+            };
             let models = args.next().ok_or_else(usage)?;
             let models = Path::new(&models);
             let image = args.next().ok_or_else(usage)?;
@@ -199,7 +205,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 models,
                 &image,
                 generation::Options {
-                    resolution: generation::Resolution::R512,
+                    resolution,
                     seed: options.seed,
                     steps: options.steps,
                     gpu: gpu.as_ref(),

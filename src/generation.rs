@@ -43,6 +43,7 @@ pub enum Resolution {
     R512,
     R1024,
     R1536,
+    R2048,
 }
 impl Resolution {
     pub const fn side(self) -> u32 {
@@ -50,6 +51,7 @@ impl Resolution {
             Self::R512 => 512,
             Self::R1024 => 1024,
             Self::R1536 => 1536,
+            Self::R2048 => 2048,
         }
     }
     pub const fn cascade(self) -> bool {
@@ -68,6 +70,7 @@ pub struct Options<'a> {
 
 pub struct Generated {
     pub mesh: mesh::Mesh,
+    /// Actual mesh grid side, which can be lower than the requested cascade tier.
     pub resolution: u32,
 }
 
@@ -796,7 +799,13 @@ pub fn generate_cropped(
         drop(fine);
         stage(Phase::EncodeFine, "Encoding image at 1024")?;
         let features = image_features(models, &image, 1024, &compute, 0)?;
-        stage(Phase::SampleFine, &format!("Sampling shape at {side}"))?;
+        let requested = resolution.side();
+        let message = if side == requested {
+            format!("Sampling shape at {side}")
+        } else {
+            format!("Sampling shape at {side} (reduced from {requested} to fit the token budget)")
+        };
+        stage(Phase::SampleFine, &message)?;
         let mut fine_weights = Weights::default();
         compute.stage_flow(&fine_checkpoint, &mut fine_weights, 0)?;
         let latent = sample_shape(
@@ -895,6 +904,64 @@ mod tests {
             .collect();
         let err =
             cascade_grid(&coords, 1024, CASCADE_TOKEN_LIMIT, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.to_string().contains("attention limit"));
+    }
+
+    #[test]
+    fn cascade_2048_uses_the_full_latent_grid() {
+        let resolution = Resolution::R2048;
+        assert!(resolution.cascade());
+        let coords = [[511; 3], [0, 3, 4], [0; 3], [0; 3]];
+        assert_eq!(
+            cascade_grid(
+                &coords,
+                resolution.side(),
+                CASCADE_TOKEN_LIMIT,
+                &AtomicBool::new(false),
+            )
+            .unwrap(),
+            (2048, vec![[0; 3], [0, 0, 1], [127; 3]])
+        );
+    }
+
+    #[test]
+    fn cascade_2048_falls_back_at_the_soft_token_limit() {
+        let coords: Vec<_> = (0..CASCADE_TOKEN_LIMIT as i32)
+            .map(|i| [i % 128 * 4, i / 128 % 128 * 4, i / (128 * 128) * 4])
+            .collect();
+        let target = Resolution::R2048.side();
+        let cancel = AtomicBool::new(false);
+        let (side, cells) = cascade_grid(
+            &coords[..coords.len() - 1],
+            target,
+            CASCADE_TOKEN_LIMIT,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(side, 2048);
+        assert_eq!(cells.len(), CASCADE_TOKEN_LIMIT - 1);
+        let (side, cells) = cascade_grid(&coords, target, CASCADE_TOKEN_LIMIT, &cancel).unwrap();
+        assert_eq!(side, 1920);
+        assert!(cells.len() < CASCADE_TOKEN_LIMIT);
+    }
+
+    #[test]
+    fn cascade_2048_floor_preserves_cells_up_to_the_hard_attention_limit() {
+        let coords: Vec<_> = (0..=MAX_ATTENTION_TOKENS as i32)
+            .map(|i| [i % 64 * 8, i / 64 % 64 * 8, i / (64 * 64) * 8])
+            .collect();
+        let target = Resolution::R2048.side();
+        let cancel = AtomicBool::new(false);
+        let (side, cells) = cascade_grid(
+            &coords[..MAX_ATTENTION_TOKENS],
+            target,
+            CASCADE_TOKEN_LIMIT,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(side, 1024);
+        assert_eq!(cells.len(), MAX_ATTENTION_TOKENS);
+        let err = cascade_grid(&coords, target, CASCADE_TOKEN_LIMIT, &cancel).unwrap_err();
         assert!(err.to_string().contains("attention limit"));
     }
 

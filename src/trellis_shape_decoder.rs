@@ -422,6 +422,8 @@ mod tests {
         assert!(validate_latent(&latent, &[[32; 3]], 512).is_err());
         assert!(validate_latent(&latent, &[[63; 3]], 1024).is_ok());
         assert!(validate_latent(&latent, &[[64; 3]], 1024).is_err());
+        assert!(validate_latent(&latent, &[[127; 3]], 2048).is_ok());
+        assert!(validate_latent(&latent, &[[128; 3]], 2048).is_err());
         assert!(validate_latent(&latent, &[[-1, 0, 0]], 1024).is_err());
         assert!(validate_latent(&latent, &[[0; 3]], 0).is_err());
         assert!(validate_latent(&latent, &[[0; 3]], 513).is_err());
