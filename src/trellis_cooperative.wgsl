@@ -73,10 +73,13 @@ var<workgroup> project_rhs: array<f16, 512>;
 @compute @workgroup_size(64)
 fn project_aligned(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) tile: vec3<u32>) {
     let depth = dims.first * 32u;
+    let stride = dims.outputs;
+    let row_base = tile.y * 16u;
+    let full_rows = row_base + 16u <= dims.third;
     var acc = coopLoadT<coop_mat16x16<f32, C>>(&result[0], 16u);
     for (var start = 0u; start < depth; start += 32u) {
         for (var i = lane; i < 256u; i += 64u) {
-            let row = tile.y * 16u + i / 16u;
+            let row = row_base + i / 16u;
             var a = vec2<f32>(0.0);
             if row < dims.third {
                 let index = row * depth + start + i % 16u;
@@ -86,16 +89,23 @@ fn project_aligned(@builtin(local_invocation_index) lane: u32, @builtin(workgrou
             project_lhs[256u + i] = f16(a.y);
         }
         workgroupBarrier();
-        let b_index = start * dims.outputs + tile.x * 16u;
+        let b_index = start * stride + tile.x * 16u;
         let a0 = coopLoadT<coop_mat16x16<f16, A>>(&project_lhs[0], 16u);
-        let b0 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index], dims.outputs);
+        let b0 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index], stride);
         acc = coopMultiplyAdd(a0, b0, acc);
         let a1 = coopLoadT<coop_mat16x16<f16, A>>(&project_lhs[256], 16u);
-        let b1 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index + 16u * dims.outputs], dims.outputs);
+        let b1 = coopLoadT<coop_mat16x16<f16, B>>(&half_weights[b_index + 16u * stride], stride);
         acc = coopMultiplyAdd(a1, b1, acc);
         workgroupBarrier();
     }
-    write_result(lane, tile, acc, dims.third);
+    let output_base = row_base * stride + tile.x * 16u;
+    // Check the whole tile and keep the index as a value operand for Naga's
+    // SPIR-V cooperative store lowering.
+    if full_rows && output_base + 15u * stride + 15u < arrayLength(&output) {
+        coopStoreT(acc, &output[output_base], stride);
+    } else {
+        write_result(lane, tile, acc, dims.third);
+    }
 }
 
 @compute @workgroup_size(64)
