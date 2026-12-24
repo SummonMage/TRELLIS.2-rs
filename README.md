@@ -19,7 +19,7 @@ query-by-key score matrix.
 | Target | Hardware validation |
 | --- | --- |
 | AMD RADV | Radeon RX 7900 XT: DINOv3, Q4_0 projections, attention, and timestep conditioning |
-| NVIDIA Vulkan | Not yet tested |
+| NVIDIA Vulkan | GeForce GTX 1080: end-to-end 512³ GLB generation, Vulkan tests, and checkpoint tests |
 | Intel Vulkan | Not yet tested |
 
 The backend targets all three vendors through the same shader path. Automatic
@@ -39,6 +39,7 @@ cargo test --locked --test vulkan -- --ignored --nocapture
 cargo run --locked -- verify-q4 /path/to/ss_flow.gguf adaLN_modulation.1.weight
 cargo run --locked -- encode-dino /path/to/dinov3.gguf masked.png features.f32le
 TRELLIS_SS_FLOW=/path/to/ss_flow.gguf TRELLIS_DINO=/path/to/dinov3.gguf \
+  TRELLIS_SHAPE_DEC=/path/to/shape_dec.gguf \
   cargo test --locked -- --ignored --nocapture
 ```
 
@@ -58,6 +59,21 @@ cargo run --release --locked -- generate-512 /path/to/models masked.png mesh.glb
 The input needs an alpha mask. The default seed is 42; each flow uses 12 Euler
 steps. The GLB contains raw dual-grid triangles without simplification, hole
 filling, or textures.
+
+### Verified 512³ generation
+
+On Windows with a GeForce GTX 1080 (8 GB, NVIDIA driver 582.66), a release
+build generated a chess pawn from a masked PNG using the [pinned Q4 weights][weights],
+seed 42, and four Euler steps per flow:
+
+```sh
+cargo run --release --locked -- generate-512 models pawn-masked.png pawn.glb --seed 42 --steps 4 --adapter 0
+```
+
+The run took 17 min 10 s and exported a GLB with 648,897 vertices and
+1,263,874 triangles. The exported positions were finite and the triangle
+indices were in range. Blender 5.2 imported all 1,263,874 triangles. All 37
+standard tests and all 7 opt-in Vulkan and checkpoint tests passed in release mode.
 
 Set `TRELLIS_ADAPTER` for hardware tests or pass `--adapter <index>` to
 `verify-q4` to select a device from the adapter list.
