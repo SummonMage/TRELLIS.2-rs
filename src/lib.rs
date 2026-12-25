@@ -1,14 +1,11 @@
-pub mod attention;
+use mage_inference::noise;
+pub use mage_inference::{attention, gguf, gpu, input, q4};
+
 pub mod dino;
 pub mod dino_encoder;
 pub mod generation;
 mod generation_mesh;
-pub mod gguf;
-pub mod gpu;
-pub mod input;
 pub mod mesh;
-mod noise;
-pub mod q4;
 pub mod sampler;
 pub mod shape_decoder;
 pub mod sparse;

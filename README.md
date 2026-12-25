@@ -6,6 +6,10 @@ or any cloud service.
 
 ## Vulkan bring-up
 
+Cargo fetches a pinned revision of [MAGE-Inference-rs](https://github.com/SummonMage/MAGE-Inference-rs).
+It provides the shared Vulkan kernels,
+weight readers, image preprocessing and noise generator.
+
 `wgpu` runs the quantized projections on Vulkan. The Q4_0 shader uses FP32
 accumulation and unpacks the half-precision scales from the packed bytes without
 requiring shader FP16, subgroups, or a vendor-specific extension. Weights are
