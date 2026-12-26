@@ -12,6 +12,8 @@ pub mod sparse;
 pub mod ss_block;
 pub mod ss_decoder;
 pub mod structure_flow;
+pub mod texture_asset;
+pub mod texture_grid;
 pub mod timestep;
 mod trellis_gpu_attention;
 mod trellis_gpu_weights;
