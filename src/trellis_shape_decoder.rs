@@ -1,4 +1,4 @@
-//! Sparse TRELLIS.2 geometry decoder with a coordinate-only cascade pass.
+//! Sparse TRELLIS.2 geometry and guided texture decoder.
 //!
 //! Adapted from `src/shape_decoder.rs` in
 //! <https://github.com/SummonMage/TRELLIS.2-rs/tree/ed6df6553e1d4ab1503d6088ec49a17c9ec2545e>.
@@ -35,6 +35,12 @@ const STAGES: [(usize, usize, usize); 4] =
 const LATENT_SCALE: u32 = 1 << STAGES.len();
 const LOW_RESOLUTION: u32 = 512;
 
+enum DecodeMode<'a> {
+    Shape,
+    Coordinates,
+    Texture(&'a mut dyn FnMut(usize, &[Coord]) -> io::Result<Subdivision>),
+}
+
 impl ShapeDecoder {
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self(Gguf::open(path)?))
@@ -49,9 +55,8 @@ impl ShapeDecoder {
         mut project: impl FnMut(&Matrix<'_>, &[f32]) -> io::Result<Vec<f32>>,
     ) -> io::Result<ShapeOutput> {
         validate_latent(latent, coords, resolution)?;
-        let (coords, mut h) = self.decode_stages(latent, coords, false, device, &mut project)?;
-        norm(&mut h, 64, 1e-5);
-        let feats7 = self.linear("output_layer", &h, 64, 7, &mut project)?;
+        let (coords, feats7) =
+            self.decode_stages(latent, coords, DecodeMode::Shape, device, &mut project)?;
         Ok(ShapeOutput { coords, feats7 })
     }
 
@@ -64,18 +69,47 @@ impl ShapeDecoder {
         mut project: impl FnMut(&Matrix<'_>, &[f32]) -> io::Result<Vec<f32>>,
     ) -> io::Result<Vec<Coord>> {
         validate_latent(latent, coords, LOW_RESOLUTION)?;
-        let (coords, _) = self.decode_stages(latent, coords, true, device, &mut project)?;
+        let (coords, _) = self.decode_stages(
+            latent,
+            coords,
+            DecodeMode::Coordinates,
+            device,
+            &mut project,
+        )?;
         Ok(coords)
+    }
+
+    /// The texture VAE shares the same sparse backbone, but uses the mesh's
+    /// encoder subdivisions rather than predicting occupancy.
+    pub(crate) fn decode_guided(
+        &mut self,
+        latent: &[f32],
+        coords: &[Coord],
+        device: &ConvDevice<'_>,
+        mut project: impl FnMut(&Matrix<'_>, &[f32]) -> io::Result<Vec<f32>>,
+        mut guide: impl FnMut(usize, &[Coord]) -> io::Result<Subdivision>,
+    ) -> io::Result<(Vec<Coord>, Vec<f32>)> {
+        self.decode_stages(
+            latent,
+            coords,
+            DecodeMode::Texture(&mut guide),
+            device,
+            &mut project,
+        )
     }
 
     fn decode_stages(
         &mut self,
         latent: &[f32],
         coords: &[Coord],
-        coords_only: bool,
+        mut mode: DecodeMode<'_>,
         device: &ConvDevice<'_>,
         project: &mut Project,
     ) -> io::Result<(Vec<Coord>, Vec<f32>)> {
+        let (kind, channels) = match mode {
+            DecodeMode::Texture(_) => ("texture", 6),
+            _ => ("shape", 7),
+        };
         let mut coords = coords.to_vec();
         let mut h = self.linear("from_latent", latent, 32, 1024, project)?;
         (device.cancel)()?;
@@ -84,7 +118,7 @@ impl ShapeDecoder {
             (device.cancel)()?;
             let start = std::time::Instant::now();
             eprintln!(
-                "TRELLIS shape decoder stage {}: {} voxels",
+                "TRELLIS {kind} decoder stage {}: {} voxels",
                 stage + 1,
                 coords.len()
             );
@@ -107,19 +141,25 @@ impl ShapeDecoder {
                 }
             }
             let name = format!("blocks.{stage}.{count}");
-            let logits = self.linear(&format!("{name}.to_subdiv"), &h, width, 8, project)?;
-            if logits.iter().any(|x| !x.is_finite()) {
-                return Err(io::Error::other("non-finite shape subdivision logits"));
-            }
-            let children = Subdivision::from_logits(&coords, &logits)?;
+            let children = match &mut mode {
+                DecodeMode::Texture(guide) => guide(stage, &coords)?,
+                _ => {
+                    let logits =
+                        self.linear(&format!("{name}.to_subdiv"), &h, width, 8, project)?;
+                    if logits.iter().any(|x| !x.is_finite()) {
+                        return Err(io::Error::other("non-finite shape subdivision logits"));
+                    }
+                    Subdivision::from_logits(&coords, &logits)?
+                }
+            };
             if children.coords().is_empty() {
                 return Err(io::Error::other(format!(
-                    "no shape voxels survived subdivision stage {stage}"
+                    "no {kind} voxels survived subdivision stage {stage}"
                 )));
             }
             // Microsoft's upsample(..., upsample_times=4) returns the coordinates
             // after four subdivisions. The last block's feature ops can't change them.
-            if coords_only && stage + 1 == STAGES.len() {
+            if matches!(mode, DecodeMode::Coordinates) && stage + 1 == STAGES.len() {
                 return Ok((children.coords().to_vec(), Vec::new()));
             }
             let mut normalized = h.clone();
@@ -152,12 +192,14 @@ impl ShapeDecoder {
             }
             h = decoded;
             eprintln!(
-                "TRELLIS shape decoder stage {} finished in {:.2}s",
+                "TRELLIS {kind} decoder stage {} finished in {:.2}s",
                 stage + 1,
                 start.elapsed().as_secs_f64()
             );
         }
-        Ok((coords, h))
+        norm(&mut h, 64, 1e-5);
+        let output = self.linear("output_layer", &h, 64, channels, project)?;
+        Ok((coords, output))
     }
 
     fn read(&mut self, name: &str, dims: &[u64], kind: Kind) -> io::Result<Vec<u8>> {
@@ -250,10 +292,10 @@ fn validate_latent(latent: &[f32], coords: &[Coord], resolution: u32) -> io::Res
 
 const CONV_ROWS: usize = 128;
 
-struct Conv {
-    weights: Vec<u8>,
-    bias: Vec<f32>,
-    ci: usize,
+pub(crate) struct Conv {
+    pub(crate) weights: Vec<u8>,
+    pub(crate) bias: Vec<f32>,
+    pub(crate) ci: usize,
 }
 
 impl Conv {
@@ -270,7 +312,7 @@ impl Conv {
             .map_err(io::Error::other)
     }
 
-    fn run(
+    pub(crate) fn run(
         &self,
         x: &[f32],
         table: &NeighborTable,
@@ -396,7 +438,7 @@ impl Linear {
     }
 }
 
-fn norm(x: &mut [f32], width: usize, epsilon: f32) {
+pub(crate) fn norm(x: &mut [f32], width: usize, epsilon: f32) {
     for row in x.chunks_exact_mut(width) {
         let mean = row.iter().sum::<f32>() / width as f32;
         let var = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / width as f32;
@@ -407,7 +449,7 @@ fn norm(x: &mut [f32], width: usize, epsilon: f32) {
     }
 }
 
-fn silu(x: &mut [f32]) {
+pub(crate) fn silu(x: &mut [f32]) {
     x.iter_mut().for_each(|v| *v /= 1. + (-*v).exp());
 }
 

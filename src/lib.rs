@@ -13,6 +13,8 @@ pub mod ss_block;
 pub mod ss_decoder;
 pub mod structure_flow;
 pub mod texture_asset;
+mod texture_decoder;
+mod texture_encoder;
 pub mod texture_grid;
 pub mod timestep;
 mod trellis_gpu_attention;
