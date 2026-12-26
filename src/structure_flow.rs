@@ -1,4 +1,4 @@
-//! Image-conditioned flow shared by sparse structure and 512³ shape SLAT.
+//! Image-conditioned flow shared by sparse structure, shape and texture SLAT.
 
 use std::{io, path::Path};
 
@@ -57,8 +57,16 @@ pub fn structure_coords() -> Vec<[i32; 3]> {
 }
 
 /// Undo the shape flow's channel-wise training normalization before decoding.
-#[allow(clippy::excessive_precision)] // Preserve the published reference literals.
 pub fn denormalize_shape(latent: &mut [f32]) -> io::Result<()> {
+    scale_shape(latent, false)
+}
+
+pub(crate) fn normalize_shape(latent: &mut [f32]) -> io::Result<()> {
+    scale_shape(latent, true)
+}
+
+#[allow(clippy::excessive_precision)] // Preserve the published reference literals.
+fn scale_shape(latent: &mut [f32], normalize: bool) -> io::Result<()> {
     const MEAN: [f32; 32] = [
         0.781296, 0.018091, -0.495192, -0.558457, 1.060530, 0.093252, 1.518149, -0.933218,
         -0.732996, 2.604095, -0.118341, -2.143904, 0.495076, -2.179512, -2.130751, -0.996944,
@@ -76,7 +84,11 @@ pub fn denormalize_shape(latent: &mut [f32]) -> io::Result<()> {
     }
     for row in latent.as_chunks_mut::<32>().0 {
         for ((x, std), mean) in row.iter_mut().zip(STD).zip(MEAN) {
-            *x = *x * std + mean;
+            *x = if normalize {
+                (*x - mean) / std
+            } else {
+                *x * std + mean
+            };
         }
     }
     Ok(())
@@ -91,9 +103,17 @@ pub struct Flow {
 
 impl Flow {
     pub fn load(path: impl AsRef<Path>, stage: Stage) -> io::Result<Self> {
-        let mut model = Gguf::open(path)?;
         let channels = stage.channels();
-        let input = Linear::load(&mut model, "input_layer", channels, WIDTH)?;
+        Self::load_widths(path, channels, channels)
+    }
+
+    pub(crate) fn load_texture(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::load_widths(path, 64, 32)
+    }
+
+    fn load_widths(path: impl AsRef<Path>, inputs: usize, channels: usize) -> io::Result<Self> {
+        let mut model = Gguf::open(path)?;
+        let input = Linear::load(&mut model, "input_layer", inputs, WIDTH)?;
         let output = Linear::load(&mut model, "out_layer", WIDTH, channels)?;
         let blocks = (0..BLOCKS)
             .map(|i| Block::load(&mut model, i, HEADS, HEAD_DIM, CONTEXT))
@@ -114,11 +134,37 @@ impl Flow {
         coords: &[[i32; 3]],
         image_features: &[f32],
         sampler: &FlowEulerGuidanceIntervalSampler,
+        project: impl FnMut(&Matrix<'_>, &[f32]) -> io::Result<Vec<f32>>,
+        attend: impl FnMut(AttentionShape, &[f32], &[f32], &[f32]) -> io::Result<Vec<f32>>,
+    ) -> io::Result<()> {
+        self.sample_conditioned(
+            latent,
+            coords,
+            image_features,
+            &[],
+            sampler,
+            project,
+            attend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sample_conditioned(
+        &mut self,
+        latent: &mut [f32],
+        coords: &[[i32; 3]],
+        image_features: &[f32],
+        shape: &[f32],
+        sampler: &FlowEulerGuidanceIntervalSampler,
         mut project: impl FnMut(&Matrix<'_>, &[f32]) -> io::Result<Vec<f32>>,
         mut attend: impl FnMut(AttentionShape, &[f32], &[f32], &[f32]) -> io::Result<Vec<f32>>,
     ) -> io::Result<()> {
         if coords.is_empty()
-            || coords.len().checked_mul(self.input.inputs) != Some(latent.len())
+            || coords.len().checked_mul(self.output.outputs) != Some(latent.len())
+            || coords
+                .len()
+                .checked_mul(self.input.inputs - self.output.outputs)
+                != Some(shape.len())
             || image_features.is_empty()
             || !image_features.len().is_multiple_of(CONTEXT)
         {
@@ -126,6 +172,7 @@ impl Flow {
         }
 
         let (cos, sin) = rope_tables(coords);
+        let mut joined = shape_conditioning(shape);
         // Every token of the negative embedding is identical. Its projected K/V
         // rows are therefore identical too, so attention needs only one such row.
         let negative_features = [0.0; CONTEXT];
@@ -151,7 +198,8 @@ impl Flow {
                 cached_t = Some((t, timestep.modulation));
             }
             let modulation = &cached_t.as_ref().unwrap().1;
-            let mut hidden = self.input.forward(x, &mut project)?;
+            let input = conditioned_input(x, &mut joined);
+            let mut hidden = self.input.forward(input, &mut project)?;
             for (block, kv) in self.blocks.iter().zip(context.as_ref().unwrap()) {
                 block.forward(
                     &mut hidden,
@@ -202,6 +250,26 @@ fn normalize_rows(hidden: &mut [f32]) {
             *x = (*x - mean) * scale;
         }
     }
+}
+
+// CFG drops only the image, not the mesh. Reuse the fixed shape portion
+// of each [noisy texture, normalized shape] row across branches and steps.
+fn shape_conditioning(shape: &[f32]) -> Vec<f32> {
+    let mut rows = vec![0.; 2 * shape.len()];
+    for (row, cond) in rows.chunks_exact_mut(64).zip(shape.chunks_exact(32)) {
+        row[32..].copy_from_slice(cond);
+    }
+    rows
+}
+
+fn conditioned_input<'a>(x: &'a [f32], joined: &'a mut [f32]) -> &'a [f32] {
+    if joined.is_empty() {
+        return x;
+    }
+    for (row, noise) in joined.chunks_exact_mut(64).zip(x.chunks_exact(32)) {
+        row[..32].copy_from_slice(noise);
+    }
+    joined
 }
 
 enum Weight {
@@ -308,6 +376,35 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_scaling_round_trips_channelwise() {
+        let original: Vec<_> = (0..64).map(|i| i as f32 / 32.0 - 1.0).collect();
+        let mut shape = original.clone();
+        normalize_shape(&mut shape).unwrap();
+        assert_ne!(shape, original);
+        denormalize_shape(&mut shape).unwrap();
+        assert!(
+            shape
+                .iter()
+                .zip(original)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        );
+    }
+
+    #[test]
+    fn texture_rows_keep_shape_attached_between_steps() {
+        let shape = [[1.; 32], [2.; 32]];
+        let mut joined = shape_conditioning(shape.as_flattened());
+        for x in [3., 4.] {
+            let noise = [[x; 32], [-x; 32]];
+            let input = conditioned_input(noise.as_flattened(), &mut joined);
+            assert_eq!(
+                input,
+                [noise[0], shape[0], noise[1], shape[1]].as_flattened()
+            );
+        }
+    }
 
     #[test]
     fn lattice_and_rope_use_xyz_order_and_leave_last_pair_alone() {

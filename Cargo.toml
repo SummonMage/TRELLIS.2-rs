@@ -2,12 +2,14 @@
 name = "trellis2"
 version = "0.1.0"
 edition = "2024"
+default-run = "trellis2"
 rust-version = "1.88"
 
 [dependencies]
 mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba", features = ["vision", "vulkan"] }
 bytemuck = "1.25"
 candle-core = { version = "0.9.2", default-features = false }
+clap = { version = "4", features = ["derive"] }
 half = "2.7"
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
 serde_json = "1"
